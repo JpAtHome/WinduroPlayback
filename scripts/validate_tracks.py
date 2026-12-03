@@ -1,8 +1,6 @@
 import json
 import math
-import os
 import re
-import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -671,7 +669,7 @@ def validate_track_file(track, label, timing, has_timing_metadata, manifest_path
             errors.append(f"{label}: {filename} has no point timestamps and needs timing.start and timing.durationSeconds.")
 
 
-def validate_manifest(manifest_path, strict=True, strict_files=None, audit_reports=None):
+def validate_manifest(manifest_path, strict=True, audit_reports=None):
     errors = []
     label_prefix = str(manifest_path.relative_to(ROOT))
     try:
@@ -830,7 +828,7 @@ def validate_manifest(manifest_path, strict=True, strict_files=None, audit_repor
             route_audit = audit_track_route(track, manifest_path, parsed_sync_line, track_label)
             if audit_reports is not None:
                 audit_reports.append(route_audit)
-            if strict and (strict_files is None or track.get("file") in strict_files):
+            if strict:
                 errors.extend(
                     format_route_audit_issue(route_audit, issue)
                     for issue in route_audit["errors"]
@@ -870,78 +868,7 @@ def validate_catalog():
     return errors
 
 
-def changed_route_files(base_ref):
-    if not base_ref:
-        raise ValueError("--changed-only requires GITHUB_BASE_REF or --base-ref.")
-    base = f"origin/{base_ref}"
-    diff = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    changed = {}
-    date_path = re.compile(r"^by-date/(\d{4}-\d{2}-\d{2})/(.+)$")
-    for changed_path in diff.stdout.splitlines():
-        match = date_path.fullmatch(changed_path.replace("\\", "/"))
-        if not match:
-            continue
-        event_id, filename = match.groups()
-        if filename.lower().endswith(".gpx"):
-            changed.setdefault(event_id, set()).add(filename)
-            continue
-        if filename != "tracks.json":
-            continue
-
-        manifest_path = BY_DATE_DIR / event_id / "tracks.json"
-        try:
-            current = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(current, dict):
-            continue
-        previous_result = subprocess.run(
-            ["git", "show", f"{base}:{changed_path}"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
-        try:
-            previous = json.loads(previous_result.stdout) if previous_result.returncode == 0 else {}
-        except json.JSONDecodeError:
-            previous = {}
-        if not isinstance(previous, dict):
-            previous = {}
-        previous_entries = previous.get("tracks")
-        current_entries = current.get("tracks")
-        if not isinstance(previous_entries, list):
-            previous_entries = []
-        if not isinstance(current_entries, list):
-            current_entries = []
-        old_tracks = {
-            track.get("file"): track
-            for track in previous_entries
-            if isinstance(track, dict) and isinstance(track.get("file"), str)
-        }
-        new_tracks = {
-            track.get("file"): track
-            for track in current_entries
-            if isinstance(track, dict) and isinstance(track.get("file"), str)
-        }
-        if previous.get("syncLine") != current.get("syncLine"):
-            changed.setdefault(event_id, set()).update(new_tracks)
-        else:
-            changed.setdefault(event_id, set()).update(
-                filename
-                for filename in old_tracks.keys() | new_tracks.keys()
-                if old_tracks.get(filename) != new_tracks.get(filename)
-            )
-    return changed
-
-
-def validate(by_date_only=False, strict=True, changed_only=False, base_ref=None):
-    strict_targets = changed_route_files(base_ref or os.environ.get("GITHUB_BASE_REF")) if changed_only else None
+def validate(by_date_only=False, strict=True):
     errors = []
     audit_reports = []
     errors.extend(validate_catalog())
@@ -955,7 +882,6 @@ def validate(by_date_only=False, strict=True, changed_only=False, base_ref=None)
                 validate_manifest(
                     manifest_path,
                     strict=strict,
-                    strict_files=strict_targets.get(event_dir.name, set()) if changed_only else None,
                     audit_reports=audit_reports,
                 )
             )
@@ -1021,20 +947,10 @@ if __name__ == "__main__":
         help="Report route audit issues without failing on them.",
     )
     parser.set_defaults(strict=True)
-    parser.add_argument(
-        "--changed-only",
-        action="store_true",
-        help="In strict mode, audit only routes changed relative to the pull request base branch.",
-    )
-    parser.add_argument("--base-ref", help="Pull request base branch name used with --changed-only.")
     args = parser.parse_args()
-    if args.changed_only and not args.strict:
-        parser.error("--changed-only requires --strict.")
     sys.exit(
         validate(
             by_date_only=args.by_date_only,
             strict=args.strict,
-            changed_only=args.changed_only,
-            base_ref=args.base_ref,
         )
     )
