@@ -23,14 +23,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - name: Regenerate catalog and by-racer manifests
+      - name: Regenerate ignored playback artifacts
         run: python scripts/update_tracks.py
-      - name: Validate manifest and GPX files
+      - name: Strictly validate all event manifests and GPX routes
         run: python scripts/validate_tracks.py
       - name: Stage site files
         run: |
           mkdir _site
-          cp -R index.html app.js styles.css colors.js catalog.json by-date by-racer _site/
+          cp -R index.html app.js styles.css colors.js by-date generated _site/
       - uses: actions/configure-pages@v5
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

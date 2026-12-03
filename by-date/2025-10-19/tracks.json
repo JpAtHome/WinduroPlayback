@@ -1,7 +1,7 @@
 {
   "syncLine": {
-    "start": [47.565778, -122.199157],
-    "end": [47.565749, -122.192227]
+    "start": [47.565535, -122.192076],
+    "end": [47.565553, -122.196534]
   },
   "tracks": [
     {
@@ -10,28 +10,34 @@
       "file": "Brian_K.gpx",
       "gear": "F2 6.3m Goya",
       "color": "#925fd3",
-      "secondaryColor": "#e53935"
+      "secondaryColor": "#e53935",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Eric H",
       "discipline": "Windsurf",
       "file": "Eric_H.gpx",
       "gear": "LT 6.0m Prisma",
-      "color": "#4d82bd"
+      "color": "#4d82bd",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Greg M",
       "discipline": "Windsurf",
       "file": "Greg_M.gpx",
       "gear": "Megacat 6.0m Ezzy",
-      "color": "#d62828"
+      "color": "#d62828",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Jon P",
       "discipline": "Windsurf",
       "file": "Jon_P.gpx",
       "gear": "Equipe 7.5m Retro",
-      "color": "#f5d400"
+      "color": "#f5d400",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Mark D",
@@ -47,6 +53,7 @@
       "gear": "168L 1370 foil 6.2m",
       "color": "#8bbe38",
       "secondaryColor": "#ffffff",
+      "startTime": "2025-10-19T18:34:33.306020Z",
       "finished": false
     },
     {
@@ -54,14 +61,17 @@
       "discipline": "Windfoil",
       "file": "Nikolay_B.gpx",
       "gear": "900foil 6.0m",
-      "color": "#f04444"
+      "color": "#f04444",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Wilson S",
       "discipline": "Windfoil",
       "file": "Wilson_S.gpx",
       "gear": "145L 6.0m",
-      "color": "#c94693"
+      "color": "#c94693",
+      "startTime": "2025-10-19T18:14:43.999Z"
     },
     {
       "name": "Alan A",
@@ -69,7 +79,8 @@
       "file": "Alan_A.gpx",
       "gear": "KT80L DW750 4.3m",
       "color": "#e0e625",
-      "secondaryColor": "#57bcf1"
+      "secondaryColor": "#57bcf1",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Christian F",
@@ -84,14 +95,17 @@
       "file": "Eric_K.gpx",
       "gear": "DT100L 4.2m",
       "color": "#ab40ae",
-      "finished": false
+      "finished": false,
+      "startTime": "2025-10-19T18:16:47.000Z"
     },
     {
       "name": "Junli Y",
       "discipline": "Wingfoil",
       "file": "Junli_Y.gpx",
       "gear": "Naish125L 4.5m",
-      "color": "#5970da"
+      "color": "#5970da",
+      "startTime": "2025-10-19T18:16:17.000Z",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Mirza G",

@@ -1,13 +1,7 @@
 {
   "syncLine": {
-    "start": [
-      47.566189,
-      -122.198717
-    ],
-    "end": [
-      47.566189,
-      -122.191979
-    ]
+    "start": [47.565535, -122.192076],
+    "end": [47.565553, -122.196534]
   },
   "tracks": [
     {
@@ -16,21 +10,24 @@
       "file": "Darius_L.gpx",
       "gear": "8.5 sail",
       "color": "#925fd3",
-      "secondaryColor": "#e53935"
+      "secondaryColor": "#e53935",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Nikolay B",
       "discipline": "Windfoil",
       "file": "Nikolay_B.gpx",
       "gear": "7.0 sail",
-      "color": "#f04444"
+      "color": "#f04444",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Plamen P",
       "discipline": "Windfoil",
       "file": "Plamen_P.gpx",
       "gear": "8.5 sail",
-      "color": "#1bdac7"
+      "color": "#1bdac7",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Brian F",
@@ -38,21 +35,24 @@
       "file": "Brian_F.gpx",
       "gear": "7.0 sail",
       "color": "#d62828",
-      "secondaryColor": "#57bcf1"
+      "secondaryColor": "#57bcf1",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Brian K",
       "discipline": "Windsurf",
       "file": "Brian_K.gpx",
       "gear": "7.5 sail",
-      "color": "#4d82bd"
+      "color": "#4d82bd",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Steve S",
       "discipline": "Windfoil",
       "file": "Steve_S.gpx",
       "gear": "6.0 sail",
-      "color": "#c9bd31"
+      "color": "#c9bd31",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Mats E",
@@ -60,7 +60,8 @@
       "file": "Mats_E.gpx",
       "gear": "8.5 sail",
       "color": "#57cc61",
-      "secondaryColor": "#ffffff"
+      "secondaryColor": "#ffffff",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Mark D",
@@ -74,14 +75,18 @@
       "discipline": "Windsurf",
       "file": "Stefan_K.gpx",
       "gear": "8.5 sail",
-      "color": "#4169e1"
+      "color": "#4169e1",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Jon P",
       "discipline": "Windsurf",
       "file": "Jon_P.gpx",
       "gear": "7.5 sail",
-      "color": "#f5d400"
+      "color": "#f5d400",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Nir A",
@@ -96,21 +101,24 @@
       "file": "Tuu_N.gpx",
       "gear": "6.0 sail",
       "color": "#ff8c00",
-      "secondaryColor": "#5970da"
+      "secondaryColor": "#5970da",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Thomas M",
       "discipline": "Wingfoil",
       "file": "Thomas_M.gpx",
       "gear": "8.0 wing",
-      "color": "#0576c6"
+      "color": "#0576c6",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Dan O",
       "discipline": "Windsurf",
       "file": "Dan_O.gpx",
       "gear": "7.5 sail",
-      "color": "#ff00a3"
+      "color": "#ff00a3",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Jeff T",
@@ -118,14 +126,17 @@
       "file": "Jeff_T.gpx",
       "gear": "7.0 wing",
       "color": "#adb041",
-      "secondaryColor": "#e271d6"
+      "secondaryColor": "#e271d6",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Troy V",
       "discipline": "Formula",
       "file": "Troy_V.gpx",
       "gear": "8.5 sail",
-      "color": "#00c853"
+      "color": "#00c853",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Morgan F",

@@ -1,13 +1,7 @@
 {
   "syncLine": {
-    "start": [
-      47.566189,
-      -122.198717
-    ],
-    "end": [
-      47.566189,
-      -122.191979
-    ]
+    "start": [47.565535, -122.192076],
+    "end": [47.565553, -122.196534]
   },
   "tracks": [
     {
@@ -15,7 +9,8 @@
       "discipline": "Windsurf",
       "file": "Giovanni_M.gpx",
       "gear": "8.3m sail",
-      "color": "#ff8c00"
+      "color": "#ff8c00",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Mats E",
@@ -23,49 +18,59 @@
       "file": "Mats_E.gpx",
       "gear": "8.5m sail",
       "color": "#57cc61",
-      "secondaryColor": "#ffffff"
+      "secondaryColor": "#ffffff",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Stefan K",
       "discipline": "Windsurf",
       "file": "Stefan_K.gpx",
       "gear": "7.5m sail",
-      "color": "#4169e1"
+      "color": "#4169e1",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Jon P",
       "discipline": "Windsurf",
       "file": "Jon_P.gpx",
       "gear": "7.5m sail",
-      "color": "#f5d400"
+      "color": "#f5d400",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Darius L",
       "discipline": "Windfoil",
       "file": "Darius_L.gpx",
       "gear": "8.5m sail",
-      "color": "#925fd3"
+      "color": "#925fd3",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Alan A",
       "discipline": "Windfoil",
       "file": "Alan_A.gpx",
       "gear": "7.0m sail",
-      "color": "#adb041"
+      "color": "#adb041",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Nikolay B",
       "discipline": "Windfoil",
       "file": "Nikolay_B.gpx",
       "gear": "7.0m sail",
-      "color": "#f04444"
+      "color": "#f04444",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Plamen P",
       "discipline": "Windfoil",
       "file": "Plamen_P.gpx",
       "gear": "8.5m sail",
-      "color": "#1bdac7"
+      "color": "#1bdac7",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Brian F",
@@ -73,7 +78,8 @@
       "file": "Brian_F.gpx",
       "gear": "6.5m sail",
       "color": "#d62828",
-      "secondaryColor": "#57bcf1"
+      "secondaryColor": "#57bcf1",
+      "finishAtLastRecordedPoint": true
     }
   ]
 }

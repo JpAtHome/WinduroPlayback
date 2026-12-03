@@ -14,7 +14,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - name: Check generated catalog
-        run: python scripts/update_tracks.py --check --check-catalog-only
-      - name: Validate manifest and GPX files
+      - name: Generate catalog and racer manifests for validation
+        run: python scripts/update_tracks.py
+      - name: Run route audit tests
+        run: python -m unittest discover -s tests
+      - name: Strictly validate all event manifests and GPX routes
         run: python scripts/validate_tracks.py --by-date-only

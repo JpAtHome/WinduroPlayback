@@ -22,25 +22,43 @@ Open [http://localhost:8000](http://localhost:8000). Press `Ctrl+C` in the termi
 - Expand **Advanced settings** to pin names, show full routes, hold position through detected GPS dropouts, or draw and adjust the relative-time sync line.
 - Select participants in the list to show or hide their tracks. Use **Show all details** to view gear, start and finish times, and timing information for every participant.
 
-## Track timing
+## Track timing and overrides
 
-Tracks with timestamps use their recorded times. For tracks without point timestamps, start time and duration are used to estimate positions between recorded points. This timing is approximate and cannot reproduce exact pauses or synchronization.
+Tracks with timestamps use their recorded times. For tracks without point timestamps, a `timing` object with `start` and `durationSeconds` estimates positions between recorded points. This timing is approximate and cannot reproduce exact pauses or synchronization.
 
-Completion times are calculated once from the manifest's default sync line: from its synced start to the first later crossing at least 30 minutes afterward. If no qualifying crossing exists, the track end is used. Moving the playback sync line does not change participant times.
+An offline route audit detects race starts and finishes from line crossings when unambiguous. It uses the unique longest gap between crossings to avoid false starts and finishes. The catalog stores the resolved start and finish times and their audit sources; completion duration is calculated from their difference.
 
-Event data lives in `by-date/YYYY-MM-DD/` (`tracks.json` plus one GPX per racer). Cross-event racer views live under `by-racer/<racer_id>/` as generated manifests that reference GPX files in `by-date/` (no duplicate GPX copies).
+When line crossings do not identify a route's start or finish, use these overrides:
 
-Use the **Event** dropdown to load one race day (`?date=YYYY-MM-DD` in the URL). Use **Racer** to compare the same person across events (`?racer=Racer_Id`). Only one of those parameters is used at a time; with no parameter, the most recent event loads. Run `python scripts/update_tracks.py` after adding dated folders to refresh `catalog.json` and the `by-racer/` manifests. Generated racer manifests assign unique primary colors from `colors.js`.
+- `startTime`: Establishes a time within the track as the start point. ISO 8601 race-start time with a timezone.
+- `startAtFirstRecordedPoint: true`: For tracks that start past the start line use the first GPX point as the start. Do not combine with `startTime`.
+- `finishAtLastRecordedPoint: true`: For tracks that finished but did not cross the finish line or ended at the beach use the last GPX point as the finish. Do not combine with 'stopTime'
+- `stopTime`: Used to set a specific end time for tracks which did not cross the finish line. ISO 8601 finish time with a timezone. Finish must be after the start.
+- `completionTime`: positive, self-reported duration in seconds. Set if the track does not provide an accurate completion time; Ex: GPS paused or stopped recording. If provided, this value is used for record-keeping.
+- `finished: false`: mark a DNF; omitted values default to `true`.
 
-Each manifest contains participant details, gear, timing estimates, track colors, and the default sync line. Set `color` and optional `secondaryColor` to six-digit hex values in event manifests; secondary colors appear in participant swatches and marker outlines, while routes stay in the primary color. **Timing for untimed tracks is estimated.**
+Use at most one finish field: `finishAtLastRecordedPoint`, `stopTime`, or `completionTime`. A DNF cannot have a finish field.
 
-Set optional `finished` to `false` in an event track entry when a participant did not finish; omitted values default to `true`. In Relative mode, an unfinished participant remains ranked by live progress until their last recorded point; in Absolute mode, the existing completion-time ordering is retained until then. At the last point, they appear as DNF at the bottom of either leaderboard. At the end of replay, DNFs are ordered by elapsed time from sync start to the last recorded point, longest first. The Participants list uses the same final-result ordering. Playback still follows the recorded route; the last point is not treated as a finish.
+## Event data and manifests
 
-## Contributing track data
+Event data lives in `by-date/YYYY-MM-DD/` (`tracks.json` plus one GPX per racer). Generated playback artifacts live under the gitignored `generated/` directory: `catalog.json` and `by-racer/<racer_id>/` manifests that reference GPX files in `by-date/` (no duplicate GPX copies).
 
-Add or update a dated folder under `by-date/`, then run `python scripts/validate_tracks.py` (and optionally `python scripts/update_tracks.py` to refresh generated files locally). GitHub Actions runs the update check and validation on every PR. When changes merge to `main`, Actions runs `scripts/update_tracks.py`, validates manifests and GPX files, and deploys the site, including the generated `by-racer/` output (which is not committed), to GitHub Pages. Each participant needs a unique primary `color` in event manifests; `secondaryColor` is optional. The check also validates catalog freshness, manifest fields, timing metadata, GPX coordinates, and timestamps.
+Use the **Event** dropdown to load one race day (`?date=YYYY-MM-DD` in the URL). Use **Racer** to compare the same person across events (`?racer=Racer_Id`). Only one of those parameters is used at a time; with no parameter, the most recent event loads. Run `python scripts/update_tracks.py` after checkout and after adding dated folders to generate `generated/catalog.json` and `generated/by-racer/` manifests. Generated racer manifests assign unique primary colors from `colors.js`.
 
-For a timestamped track that needs a manual crossing at the default sync gate, set top-level `startTime` to the intended ISO 8601 timestamp. The override is ignored for non-default gates, where crossings are recalculated from the GPX route. For tracks without point timestamps, put estimated timing in a `timing` object with `start` and `durationSeconds`.
+Each manifest contains participant details, gear, timing estimates, track colors, and the default sync line. Set `color` and optional `secondaryColor` to six-digit hex values in event manifests; secondary colors appear in participant swatches and marker outlines, while routes stay in the primary color.
+
+## Contributing
+
+- Add or update event source files under `by-date/YYYY-MM-DD/`. Do not edit or commit generated files in `generated/`.
+- Give each participant a unique `color` in the event manifest; `secondaryColor` is optional.
+- Before submitting, run:
+
+  ```powershell
+  python scripts/update_tracks.py
+  python scripts/validate_tracks.py
+  ```
+
+Route validation is strict by default. Use `--non-strict` to inspect route findings without failing on them; manifest and GPX errors still fail validation. Pull requests regenerate artifacts and run strict validation. Deployment regenerates and validates artifacts before publishing.
 
 ## Map and data
 

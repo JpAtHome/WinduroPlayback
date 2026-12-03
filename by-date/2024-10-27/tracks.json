@@ -1,27 +1,33 @@
 {
   "syncLine": {
-    "start": [47.566914, -122.200241],
-    "end": [47.566914, -122.194565]
+    "start": [47.565535, -122.192076],
+    "end": [47.565553, -122.196534]
   },
   "tracks": [
     {
       "name": "Brendan K",
       "discipline": "Wingfoil",
       "file": "Brendan_K.gpx",
-      "color": "#5970da"
+      "color": "#5970da",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Darius L",
       "discipline": "Windfoil",
       "file": "Darius_L.gpx",
       "color": "#925fd3",
-      "secondaryColor": "#e53935"
+      "secondaryColor": "#e53935",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Sergey M",
       "discipline": "Wingfoil",
       "file": "Sergey_M.gpx",
-      "color": "#49a037"
+      "color": "#49a037",
+      "startTime": "2024-10-27T17:43:30.000Z",
+      "finishAtLastRecordedPoint": true
     }
   ]
 }

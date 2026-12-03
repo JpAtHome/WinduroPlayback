@@ -415,6 +415,23 @@ button:disabled {
   white-space: nowrap;
 }
 
+.track-audit-badge {
+  min-width: 0;
+  flex: 0 0 auto;
+  padding: 2px 5px;
+  border: 1px solid #a34a43;
+  border-radius: 999px;
+  background: #482724;
+  color: #ffb1a9;
+  font-size: 0.58rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.track-audit-badge[hidden] {
+  display: none;
+}
+
 .track-discipline-badge[data-discipline="Windsurf"] {
   border-color: #4f9a9f;
   background: #1d3c42;

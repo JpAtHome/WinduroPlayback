@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate catalog.json and by-racer manifests from by-date event folders."""
+"""Generate playback artifacts from by-date event folders."""
 
 import argparse
 import json
@@ -8,11 +8,14 @@ import shutil
 import sys
 from pathlib import Path
 
+from validate_tracks import audit_track_route
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BY_DATE_DIR = ROOT / "by-date"
-BY_RACER_DIR = ROOT / "by-racer"
-CATALOG_PATH = ROOT / "catalog.json"
+GENERATED_DIR = ROOT / "generated"
+BY_RACER_DIR = GENERATED_DIR / "by-racer"
+CATALOG_PATH = GENERATED_DIR / "catalog.json"
 COLORS_PATH = ROOT / "colors.js"
 DATE_FOLDER_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -100,9 +103,24 @@ def collect_events():
 
 
 def build_catalog(events, racer_ids):
+    route_audits = {}
+    for event in events:
+        line = event["manifest"]["syncLine"]
+        sync_line = [line.get("start"), line.get("end")]
+        for track in event["tracks"]:
+            racer_id = track_file_stem(track)
+            if not racer_id:
+                continue
+            route_audits[f'{event["id"]}/{racer_id}'] = audit_track_route(
+                track,
+                event["dir"] / "tracks.json",
+                sync_line,
+                f'{event["id"]}/{track.get("name", racer_id)}',
+            )
     return {
         "dates": [{"id": event["id"], "label": event["label"]} for event in events],
         "racers": [{"id": racer_id, "label": racer_label(racer_id)} for racer_id in racer_ids],
+        "routeAudits": route_audits,
     }
 
 
@@ -124,7 +142,7 @@ def build_by_racer_manifests(events, colors):
                 )
                 sys.exit(1)
 
-            relative_file = f"../../by-date/{event['id']}/{track['file']}"
+            relative_file = f"../../../by-date/{event['id']}/{track['file']}"
             racer_entries.setdefault(racer_id, []).append(
                 {
                     "event_id": event["id"],
@@ -163,7 +181,17 @@ def build_by_racer_manifests(events, colors):
                 "file": entry["relative_file"],
                 "color": color,
             }
-            for optional_key in ("gear", "secondaryColor", "startTime", "timing", "finished"):
+            for optional_key in (
+                "gear",
+                "secondaryColor",
+                "startTime",
+                "startAtFirstRecordedPoint",
+                "finishAtLastRecordedPoint",
+                "timing",
+                "finished",
+                "completionTime",
+                "stopTime",
+            ):
                 if optional_key in source_track:
                     manifest_track[optional_key] = source_track[optional_key]
             manifest_tracks.append(manifest_track)
@@ -178,6 +206,7 @@ def build_by_racer_manifests(events, colors):
 
 
 def write_catalog(catalog):
+    CATALOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     CATALOG_PATH.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
 
 
@@ -201,12 +230,12 @@ def main():
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Exit with status 1 if generated catalog.json or by-racer output is out of date.",
+        help="Exit with status 1 if generated/catalog.json or generated/by-racer output is out of date.",
     )
     parser.add_argument(
         "--check-catalog-only",
         action="store_true",
-        help="With --check, only verify catalog.json (skip by-racer output).",
+        help="With --check, only verify generated/catalog.json (skip by-racer output).",
     )
     args = parser.parse_args()
 
@@ -227,13 +256,13 @@ def main():
     if args.check:
         stale = False
         if not CATALOG_PATH.is_file():
-            print("update_tracks check failed: catalog.json is missing; run scripts/update_tracks.py.", file=sys.stderr)
+            print("update_tracks check failed: generated/catalog.json is missing; run scripts/update_tracks.py.", file=sys.stderr)
             stale = True
         else:
             existing = load_manifest(CATALOG_PATH)
             if existing != catalog:
                 print(
-                    "update_tracks check failed: catalog.json is stale; run scripts/update_tracks.py.",
+                    "update_tracks check failed: generated/catalog.json is stale; run scripts/update_tracks.py.",
                     file=sys.stderr,
                 )
                 stale = True
@@ -241,7 +270,7 @@ def main():
         if args.check_catalog_only:
             if stale:
                 sys.exit(1)
-            print(f"catalog.json is up to date for {len(events)} events and {len(racer_ids)} racers.")
+            print(f"generated/catalog.json is up to date for {len(events)} events and {len(racer_ids)} racers.")
             return 0
 
         for racer_id, payload in manifests.items():
@@ -291,7 +320,7 @@ def main():
     write_catalog(catalog)
     write_by_racer(manifests)
     print(
-        f"Wrote catalog.json, {len(racer_ids)} by-racer folders, and manifests for "
+        f"Wrote generated/catalog.json and {len(racer_ids)} generated/by-racer folders for "
         f"{len(events)} events.",
     )
     return 0
