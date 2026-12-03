@@ -1,0 +1,22 @@
+{
+  "syncLine": {
+    "start": [
+      47.565535,
+      -122.192076
+    ],
+    "end": [
+      47.565553,
+      -122.196534
+    ]
+  },
+  "tracks": [
+    {
+      "name": "Jon P",
+      "discipline": "Windfoil",
+      "file": "Jon_P.gpx",
+      "gear": "SB 1100 Freeride foil and 7.5 Retro",
+      "color": "#f5d400",
+      "startAtFirstRecordedPoint": true
+    }
+  ]
+}

@@ -39,8 +39,9 @@
       "name": "Jon P",
       "discipline": "Windsurf",
       "file": "Jon_P.gpx",
+      "gear": "Mistral Prodigy and 90's 7.5m sail",
       "color": "#f5d400",
-      "finishAtLastRecordedPoint": true
+      "stopTime": "2021-09-18T16:03:37-07:00"
     },
     {
       "name": "Michal P",
