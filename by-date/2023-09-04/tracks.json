@@ -9,7 +9,9 @@
       "discipline": "Windfoil",
       "file": "Darius_L.gpx",
       "gear": "8.5m sail",
-      "color": "#925fd3"
+      "color": "#925fd3",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Brian C",
@@ -45,14 +47,17 @@
       "discipline": "Windsurf",
       "file": "Greg_M.gpx",
       "gear": "9.8m sail",
-      "color": "#d62828"
+      "color": "#d62828",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Jon P",
       "discipline": "Windsurf",
       "file": "Jon_P.gpx",
       "gear": "10.0m sail",
-      "color": "#f5d400"
+      "color": "#f5d400",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Gus G",

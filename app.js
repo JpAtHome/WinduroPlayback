@@ -1,4 +1,4 @@
-const CATALOG_URL = new URL("./catalog.json", document.baseURI);
+const CATALOG_URL = new URL("./generated/catalog.json", document.baseURI);
 let trackManifestUrl = null;
 let viewSelection = null;
 let urlSpecifiesView = false;
@@ -36,7 +36,6 @@ const GPS_SPIKE_MAX_SPEED_METERS_PER_SECOND = 30;
 const GPS_SPIKE_RETURN_DISTANCE_METERS = 100;
 const GPS_SPIKE_MIN_EXCURSION_METERS = 500;
 const GPS_SPIKE_LOOKAHEAD_POINTS = 60;
-const MIN_FINISH_AFTER_SYNC_SECONDS = 30 * 60;
 const clockFormatter = new Intl.DateTimeFormat(undefined, {
   hour: "2-digit",
   minute: "2-digit",
@@ -261,7 +260,7 @@ function isAllowedTrackFileReference(file) {
   if (typeof file !== "string" || !file.toLowerCase().endsWith(".gpx")) return false;
   if (file.includes("\\") || file.startsWith("/")) return false;
   if (!file.includes("/")) return !file.includes("..");
-  return /^\.\.\/\.\.\/by-date\/\d{4}-\d{2}-\d{2}\/[^/]+\.gpx$/i.test(file);
+  return /^\.\.\/\.\.\/\.\.\/by-date\/\d{4}-\d{2}-\d{2}\/[^/]+\.gpx$/i.test(file);
 }
 
 async function loadCatalog() {
@@ -308,7 +307,7 @@ function resolveViewSelection(catalog) {
   viewSelection = { kind, id };
   trackManifestUrl =
     kind === "racer"
-      ? new URL(`./by-racer/${id}/tracks.json`, document.baseURI)
+      ? new URL(`./generated/by-racer/${id}/tracks.json`, document.baseURI)
       : new URL(`./by-date/${id}/tracks.json`, document.baseURI);
 
   return { warning: warnings.join(" ") };
@@ -381,7 +380,15 @@ function bindViewControls() {
   });
 }
 
-async function loadTrackManifest() {
+function routeAuditForFile(catalog, file) {
+  const resolvedPath = new URL(file, trackManifestUrl).pathname;
+  const match = resolvedPath.match(/\/by-date\/(\d{4}-\d{2}-\d{2})\/([^/]+)\.gpx$/i);
+  if (!match) return null;
+  const racerId = decodeURIComponent(match[2]);
+  return catalog.routeAudits?.[`${match[1]}/${racerId}`] ?? null;
+}
+
+async function loadTrackManifest(catalog) {
   const response = await fetch(trackManifestUrl);
   if (!response.ok) throw new Error(`Could not load track manifest (${response.status} ${response.statusText}).`);
 
@@ -427,7 +434,7 @@ async function loadTrackManifest() {
     }
     if (!isAllowedTrackFileReference(entry.file)) {
       throw new Error(
-        `Track ${entry.name} needs a GPX filename or ../../by-date/YYYY-MM-DD/name.gpx reference in the track manifest.`,
+        `Track ${entry.name} needs a GPX filename or ../../../by-date/YYYY-MM-DD/name.gpx reference in the track manifest.`,
       );
     }
     const fileKey = entry.file.toLowerCase();
@@ -444,6 +451,52 @@ async function loadTrackManifest() {
     }
     if (entry.finished !== undefined && typeof entry.finished !== "boolean") {
       throw new Error(`${entry.name} finished must be a boolean in the track manifest.`);
+    }
+    for (const boundaryFlag of ["startAtFirstRecordedPoint", "finishAtLastRecordedPoint"]) {
+      if (entry[boundaryFlag] !== undefined && typeof entry[boundaryFlag] !== "boolean") {
+        throw new Error(`${entry.name} ${boundaryFlag} must be a boolean in the track manifest.`);
+      }
+    }
+    const hasCompletionTime = entry.completionTime !== undefined && entry.completionTime !== null;
+    if (
+      hasCompletionTime &&
+      (typeof entry.completionTime !== "number" ||
+        !Number.isFinite(entry.completionTime) ||
+        entry.completionTime <= 0)
+    ) {
+      throw new Error(`${entry.name} completionTime must be a positive number of seconds in the track manifest.`);
+    }
+    if (hasCompletionTime && entry.finished === false) {
+      throw new Error(`${entry.name} cannot set completionTime when finished is false.`);
+    }
+    const hasStopTime = entry.stopTime !== undefined && entry.stopTime !== null;
+    if (hasStopTime) {
+      const stopHasTimezone =
+        typeof entry.stopTime === "string" &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(
+          entry.stopTime,
+        );
+      if (!stopHasTimezone || !Number.isFinite(Date.parse(entry.stopTime))) {
+        throw new Error(`${entry.name} stopTime must be an ISO 8601 date-time with a timezone.`);
+      }
+    }
+    if (hasStopTime && hasCompletionTime) {
+      throw new Error(`${entry.name} cannot combine stopTime with completionTime.`);
+    }
+    if (hasStopTime && entry.finished === false) {
+      throw new Error(`${entry.name} cannot use stopTime when finished is false.`);
+    }
+    if (entry.startAtFirstRecordedPoint === true && entry.startTime !== undefined && entry.startTime !== null) {
+      throw new Error(`${entry.name} cannot combine startAtFirstRecordedPoint with startTime.`);
+    }
+    if (entry.finishAtLastRecordedPoint === true && hasCompletionTime) {
+      throw new Error(`${entry.name} cannot combine finishAtLastRecordedPoint with completionTime.`);
+    }
+    if (entry.finishAtLastRecordedPoint === true && entry.finished === false) {
+      throw new Error(`${entry.name} cannot use finishAtLastRecordedPoint when finished is false.`);
+    }
+    if (hasStopTime && entry.finishAtLastRecordedPoint === true) {
+      throw new Error(`${entry.name} cannot combine stopTime with finishAtLastRecordedPoint.`);
     }
     if (!DISCIPLINES.includes(entry.discipline)) {
       throw new Error(
@@ -534,7 +587,12 @@ async function loadTrackManifest() {
       gear: hasGear ? entry.gear.trim() : null,
       finished: entry.finished ?? true,
       startTime: hasStartTime ? entry.startTime : null,
+      startAtFirstRecordedPoint: entry.startAtFirstRecordedPoint ?? false,
+      finishAtLastRecordedPoint: entry.finishAtLastRecordedPoint ?? false,
+      stopTime: hasStopTime ? entry.stopTime : null,
+      completionTime: hasCompletionTime ? entry.completionTime : null,
       timing,
+      routeAudit: routeAuditForFile(catalog, entry.file),
       color,
       secondaryColor,
     };
@@ -807,56 +865,28 @@ function findNearestPointToSyncLine(points, line, origin, latitudeScale) {
   return nearestIndex;
 }
 
+function auditedCompletionDuration(audit) {
+  if (!Number.isFinite(audit?.startEpochSeconds) || !Number.isFinite(audit?.finishEpochSeconds)) {
+    return null;
+  }
+  const duration = audit.finishEpochSeconds - audit.startEpochSeconds;
+  return Number.isFinite(duration) && duration > 0 ? duration : null;
+}
+
 function getTrackSyncElapsed(track, line) {
-  let syncElapsed = null;
-  if (track.startTime && defaultSyncLine && syncLinesMatch(line, defaultSyncLine)) {
-    syncElapsed = Date.parse(track.startTime) / 1000 - track.absoluteStart;
-  } else {
-    const origin = {
-      lat: (line.start.lat + line.end.lat) / 2,
-      lon: (line.start.lon + line.end.lon) / 2,
-    };
-    const latitudeScale = 111_320 * Math.cos((origin.lat * Math.PI) / 180);
-    for (let index = 0; index < track.points.length - 1; index += 1) {
-      const fraction = findSegmentIntersectionFraction(
-        track.points[index],
-        track.points[index + 1],
-        line.start,
-        line.end,
-        origin,
-        latitudeScale,
-      );
-      if (fraction === null) continue;
-
-      const first = track.points[index];
-      const second = track.points[index + 1];
-      syncElapsed = first.elapsed + (second.elapsed - first.elapsed) * fraction;
-      break;
-    }
-
-    if (syncElapsed === null) {
-      const nearestIndex = findNearestPointToSyncLine(track.points, line, origin, latitudeScale);
-      syncElapsed = track.points[nearestIndex].elapsed;
-    }
+  const usesDefaultSync = defaultSyncLine && syncLinesMatch(line, defaultSyncLine);
+  if (usesDefaultSync) {
+    const startEpochSeconds = track.startTime
+      ? Date.parse(track.startTime) / 1000
+      : track.routeAudit?.startEpochSeconds;
+    return Number.isFinite(startEpochSeconds) ? startEpochSeconds - track.absoluteStart : null;
   }
 
-  return syncElapsed;
-}
-
-function setTrackSyncPoint(track, line) {
-  if (!track.timingReady || track.error) return;
-  track.syncElapsed = getTrackSyncElapsed(track, line);
-}
-
-function calculateTrackCompletion(track, line) {
-  if (track.completionCalculated || !track.timingReady || track.error) return;
-  const startElapsed = getTrackSyncElapsed(track, line);
   const origin = {
     lat: (line.start.lat + line.end.lat) / 2,
     lon: (line.start.lon + line.end.lon) / 2,
   };
   const latitudeScale = 111_320 * Math.cos((origin.lat * Math.PI) / 180);
-  let finishElapsed = null;
   for (let index = 0; index < track.points.length - 1; index += 1) {
     const fraction = findSegmentIntersectionFraction(
       track.points[index],
@@ -870,20 +900,60 @@ function calculateTrackCompletion(track, line) {
 
     const first = track.points[index];
     const second = track.points[index + 1];
-    const crossingElapsed = first.elapsed + (second.elapsed - first.elapsed) * fraction;
-    if (crossingElapsed - startElapsed < MIN_FINISH_AFTER_SYNC_SECONDS) continue;
-    finishElapsed = crossingElapsed;
-    break;
+    return first.elapsed + (second.elapsed - first.elapsed) * fraction;
   }
 
-  track.completionCalculated = true;
-  track.finishElapsed = finishElapsed;
-  track.completionStartTime = track.absoluteStart + startElapsed;
-  track.completionTime =
-    finishElapsed === null ? track.absoluteEnd : track.absoluteStart + finishElapsed;
-  track.completionDuration = Math.max(0, track.completionTime - track.completionStartTime);
-  track.dnfDuration = Math.max(0, track.absoluteEnd - track.completionStartTime);
-  if (track.card) setTrackTimes(track);
+  const nearestIndex = findNearestPointToSyncLine(track.points, line, origin, latitudeScale);
+  return track.points[nearestIndex].elapsed;
+}
+
+function setTrackSyncPoint(track, line) {
+  if (!track.timingReady || track.error || track.points.length === 0) {
+    track.syncElapsed = null;
+    track.relativePlaybackUnavailable = true;
+    return;
+  }
+  const syncElapsed = getTrackSyncElapsed(track, line);
+  track.syncElapsed = Number.isFinite(syncElapsed) ? syncElapsed : null;
+  track.relativePlaybackUnavailable = track.syncElapsed === null;
+}
+
+function calculateTrackCompletion(track, line) {
+  if (
+    track.completionCalculated ||
+    !track.timingReady ||
+    track.error ||
+    !isDefaultSyncLine(line)
+  ) {
+    return;
+  }
+  const audit = track.routeAudit;
+  if (!audit || audit.checks?.start?.status !== "passed") return;
+  const completionDuration = auditedCompletionDuration(audit);
+  if (
+    audit?.status === "finished" &&
+    completionDuration !== null
+  ) {
+    track.completionCalculated = true;
+    track.completionStartTime = audit.startEpochSeconds;
+    track.completionTime = audit.finishEpochSeconds;
+    track.completionDuration = completionDuration;
+    track.dnfDuration = Math.max(0, track.absoluteEnd - track.completionStartTime);
+    if (track.card) setTrackTimes(track);
+    return;
+  }
+  if (
+    audit?.status === "DNF" &&
+    Number.isFinite(audit.startEpochSeconds)
+  ) {
+    track.completionCalculated = true;
+    track.completionStartTime = audit.startEpochSeconds;
+    track.completionTime = null;
+    track.completionDuration = null;
+    track.dnfDuration = Math.max(0, track.absoluteEnd - audit.startEpochSeconds);
+    if (track.card) setTrackTimes(track);
+    return;
+  }
 }
 
 function updateSyncLineLayer(line = syncLine) {
@@ -970,7 +1040,10 @@ function updateSyncLineVisibility() {
 function setSyncLine(line, resetRelativeTimeline = false) {
   syncLine = line;
   updateSyncLineLayer();
-  for (const track of tracks) setTrackSyncPoint(track, syncLine);
+  for (const track of tracks) {
+    setTrackSyncPoint(track, syncLine);
+    setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
+  }
   if (syncLineHandles.length === 0) {
     syncLineHandles.push(createSyncLineHandle("start"), createSyncLineHandle("end"));
   }
@@ -1097,6 +1170,7 @@ function trackCard(track) {
       <span class="swatch participant-color-dot"></span>
       <span class="track-label"></span>
       <span class="track-discipline-badge"></span>
+      <span class="track-audit-badge" hidden>Error</span>
       <span class="track-completion" title="Completion duration"></span>
     </div>
     <div class="track-detail" hidden>
@@ -1113,6 +1187,15 @@ function trackCard(track) {
   disciplineBadge.textContent = track.discipline;
   disciplineBadge.dataset.discipline = track.discipline;
   disciplineBadge.setAttribute("aria-label", `Discipline: ${track.discipline}`);
+  const auditBadge = card.querySelector(".track-audit-badge");
+  const auditErrors = track.routeAudit?.errors ?? [];
+  const recommendations = track.routeAudit?.recommendations ?? [];
+  auditBadge.hidden = auditErrors.length === 0;
+  auditBadge.title = [
+    ...auditErrors,
+    ...recommendations.map((recommendation) => `Recommendation: ${recommendation}`),
+  ].join(" ");
+  auditBadge.setAttribute("aria-label", `Route audit unresolved for ${track.name}`);
   track.cardCompletion = card.querySelector(".track-completion");
   track.cardGear = card.querySelector(".track-gear");
   track.cardTimes = card.querySelector(".track-times");
@@ -1149,9 +1232,21 @@ function setTrackError(track, message) {
       track.finished ? "Completion duration unavailable" : "Did not finish.";
     track.cardGear.textContent = track.gear ? `Gear: ${track.gear}` : "Gear: not provided";
     track.cardTimes.textContent = "Start and finish times unavailable";
-    track.cardDetail.textContent = message;
-    track.cardDetail.classList.add("track-error");
+    setTrackMetadata(track, message);
   }
+}
+
+function setTrackMetadata(track, message) {
+  const auditErrors = track.routeAudit?.errors ?? [];
+  const recommendations = track.routeAudit?.recommendations ?? [];
+  track.cardDetail.textContent = [
+    message,
+    ...auditErrors,
+    ...recommendations.map((recommendation) => `Recommendation: ${recommendation}`),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  track.cardDetail.classList.toggle("track-error", auditErrors.length > 0 || Boolean(track.error));
 }
 
 function gpsHoldNote(track) {
@@ -1162,7 +1257,7 @@ function gpsHoldNote(track) {
   const estimatedDuration = track.hasTimestamps
     ? ""
     : ` (~${formatDuration(Math.ceil(heldDuration))})`;
-  return ` · ${count} GPS jump${count === 1 ? "" : "s"} held at prior position${estimatedDuration}`;
+  return `${count} GPS jump${count === 1 ? "" : "s"} held at prior position${estimatedDuration}`;
 }
 
 function setTrackTimes(track) {
@@ -1191,52 +1286,67 @@ function setTrackTimes(track) {
     track.absoluteEnd = startEpoch + track.durationSeconds;
     track.timingReady = true;
   }
-  if (track.startTime) {
-    const syncTimestamp = Date.parse(track.startTime) / 1000;
-    if (syncTimestamp < track.absoluteStart || syncTimestamp > track.absoluteEnd) {
-      setTrackError(
-        track,
-        `${track.name} startTime must be within its recorded GPX timestamps or supplied timing overrides.`,
-      );
-      return;
-    }
-  }
   track.cardGear.textContent = track.gear ? `Gear: ${track.gear}` : "Gear: not provided";
+  if (!track.timingReady) {
+    track.cardCompletion.textContent = track.finished ? "Unavailable" : "DNF";
+    track.cardCompletion.title = track.finished
+      ? "Playback timing is unavailable."
+      : "Did not finish; playback timing is unavailable.";
+    track.cardTimes.textContent = "Playback timing unavailable";
+    setTrackMetadata(
+      track,
+      `${track.points.length.toLocaleString()} points · timing unavailable; not played back`,
+    );
+    return;
+  }
+  if (!track.completionCalculated) {
+    track.cardCompletion.textContent = track.finished ? "Unavailable" : "DNF";
+    track.cardCompletion.title = "No audited completion timing is available.";
+    track.cardTimes.textContent = "Completion timing unavailable";
+    setTrackMetadata(track, `${track.points.length.toLocaleString()} points · awaiting route audit timing`);
+    return;
+  }
+  if (
+    track.finished &&
+    (!Number.isFinite(track.completionStartTime) ||
+      !Number.isFinite(track.completionTime) ||
+      !Number.isFinite(track.completionDuration))
+  ) {
+    track.cardCompletion.textContent = "Unavailable";
+    track.cardCompletion.title = "No calculated or self-reported completion time is available.";
+    track.cardTimes.textContent = "Completion timing unavailable";
+    setTrackMetadata(track, `${track.points.length.toLocaleString()} points · completion timing unavailable`);
+    return;
+  }
   if (track.timingReady) {
-    const completionStartTime = Number.isFinite(track.completionStartTime)
-      ? track.completionStartTime
-      : track.absoluteStart;
-    const completionTime = Number.isFinite(track.completionTime)
-      ? track.completionTime
-      : track.absoluteEnd;
-    const completionDuration = Number.isFinite(track.completionDuration)
-      ? track.completionDuration
-      : track.absoluteEnd - track.absoluteStart;
-    const finishMethod = Number.isFinite(track.finishElapsed)
-      ? "finish-line crossing"
-      : "end of recorded track";
+    const completionStartTime = track.completionStartTime;
+    const completionTime = track.completionTime;
+    const completionDuration = track.completionDuration;
     if (track.finished) {
       track.cardCompletion.textContent = `${track.approximate ? "* " : ""}${formatDuration(completionDuration)}`;
-      track.cardCompletion.title = `${track.approximate ? "Estimated " : ""}duration from sync start to ${finishMethod}.`;
+      track.cardCompletion.title = `${track.approximate ? "Estimated " : ""}duration from race start to finish.`;
     }
     track.cardTimes.textContent = !track.finished
       ? `Start: ${formatClock(completionStartTime)} · Last recorded: ${formatClock(track.absoluteEnd)}`
       : `Start: ${formatClock(completionStartTime)} · Finish: ${formatClock(completionTime)}`;
-    track.cardDetail.textContent =
-      `${track.points.length.toLocaleString()} points · ${
-        track.approximate ? "Estimated timing" : "Recorded GPX timestamps"
-      }${gpsHoldNote(track)}${track.startTime ? " · Default-gate sync uses startTime" : ""} · ${
-        !track.finished
-          ? `DNF · ${formatDuration(track.dnfDuration)} to last recorded point`
-          : `${Number.isFinite(track.finishElapsed) ? "Finish-line crossing" : "Track end"} used`
-      }`;
+    const timingDetails = [
+      track.approximate ? "Estimated timing" : "Recorded GPX timestamps",
+      gpsHoldNote(track),
+      !track.finished ? `DNF · ${formatDuration(track.dnfDuration)} to last recorded point` : "",
+    ].filter(Boolean);
+    setTrackMetadata(
+      track,
+      `${track.points.length.toLocaleString()} points · ${timingDetails.join(" · ")}`,
+    );
   } else {
     track.cardCompletion.textContent = track.finished ? "Unavailable" : "DNF";
     track.cardCompletion.title =
       track.finished ? "Completion duration unavailable" : "Did not finish.";
     track.cardTimes.textContent = "Start and finish times unavailable";
-    track.cardDetail.textContent =
-      `${track.points.length.toLocaleString()} points · missing timing.start and timing.durationSeconds in the track manifest`;
+    setTrackMetadata(
+      track,
+      `${track.points.length.toLocaleString()} points · missing timing.start and timing.durationSeconds in the track manifest`,
+    );
   }
 }
 
@@ -1250,7 +1360,7 @@ function configureGpsSpikeCorrection(track, enabled) {
       : track.durationSeconds / (track.points.length - 1);
   track.gpsHolds = enabled ? detectGpsDropouts(track.points, nominalSampleSeconds) : [];
   track.fullLine.setLatLngs(trackCoordinates(track));
-  setLayerVisibility(track.fullLine, track.visible && ui.showFullTrack.checked);
+  setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
   track.lastIndex = -1;
   if (track.card) setTrackTimes(track);
 }
@@ -1261,8 +1371,29 @@ function pointTime(track, index, activeMode) {
     : track.points[index].elapsed - track.syncElapsed;
 }
 
+function canPlaybackTrack(track) {
+  return (
+    track.timingReady &&
+    !track.error &&
+    (mode === "absolute" || Number.isFinite(track.syncElapsed))
+  );
+}
+
+function shouldShowFullTrack(track) {
+  return (
+    track.visible &&
+    (
+      !track.timingReady ||
+      (mode === "relative" && track.relativePlaybackUnavailable) ||
+      ui.showFullTrack.checked
+    )
+  );
+}
+
 function getTimelineBounds() {
-  const readyTracks = tracks.filter((track) => track.visible && track.timingReady && !track.error);
+  const readyTracks = tracks.filter(
+    (track) => track.visible && canPlaybackTrack(track),
+  );
   if (readyTracks.length === 0) return null;
   if (mode === "relative") {
     const start = Math.min(
@@ -1302,7 +1433,7 @@ function setLayerVisibility(layer, visible) {
 function syncTrackVisibility(track) {
   setLayerVisibility(track.marker, track.visible);
   setLayerVisibility(track.progressLine, track.visible);
-  setLayerVisibility(track.fullLine, track.visible && ui.showFullTrack.checked);
+  setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
   if (track.visible) updateMap(true);
 }
 
@@ -1480,26 +1611,49 @@ function updateLeaderboard(positionStates) {
       ? `${track.approximate ? "* " : ""}${formatDuration(track.completionDuration)}`
       : "";
     completion.title = didNotFinish
-      ? `Did not finish; ordered by ${formatDuration(track.dnfDuration)} from sync start to last recorded point.`
+      ? `Did not finish; ordered by ${formatDuration(track.dnfDuration)} from race start to last recorded point.`
       : finished
-      ? `${track.approximate ? "Estimated " : ""}elapsed time to ${
-          Number.isFinite(track.finishElapsed) ? "finish-line crossing" : "end of recorded track"
-        }.`
+      ? `${track.approximate ? "Estimated " : ""}completion time reached.`
       : "";
     return row;
   });
   ui.leaderboardList.replaceChildren(...rows);
   ui.leaderboardEmpty.hidden = ranking.length > 0;
+  ui.leaderboardEmpty.textContent = tracks.some(
+    (track) => track.visible && !track.completionCalculated,
+  )
+    ? "Unverified routes are excluded from the leaderboard."
+    : "No visible participants.";
   animateLeaderboardRows(rows, previousPositions);
 }
 
 function updateMap(force = false) {
   const positionStates = [];
   for (const track of tracks) {
-    if (!track.visible || !track.timingReady || track.error) {
+    if (!track.visible || (track.error && !track.relativePlaybackUnavailable)) {
       setMarkerVisible(track, false);
       track.progressLine.setLatLngs([]);
       continue;
+    }
+    if (!canPlaybackTrack(track)) {
+      if (!track.relativePlaybackUnavailable) {
+        setMarkerVisible(track, false);
+        track.progressLine.setLatLngs([]);
+        continue;
+      }
+      track.progressLine.setLatLngs([]);
+      setLayerVisibility(track.fullLine, true);
+      const lastPoint = track.points[track.points.length - 1];
+      if (lastPoint) {
+        track.marker.setLatLng([lastPoint.lat, lastPoint.lon]);
+        setMarkerVisible(track, true);
+      } else {
+        setMarkerVisible(track, false);
+      }
+      continue;
+    }
+    if (track.relativePlaybackUnavailable && mode === "relative") {
+      setLayerVisibility(track.fullLine, true);
     }
     const state = findPosition(track, currentTime);
     if (!state) {
@@ -1507,7 +1661,7 @@ function updateMap(force = false) {
       track.progressLine.setLatLngs([]);
       continue;
     }
-    positionStates.push({ track, state });
+    if (track.completionCalculated) positionStates.push({ track, state });
     track.marker.setLatLng([state.position.lat, state.position.lon]);
     setMarkerVisible(track, true);
     if (!state.started) {
@@ -1537,6 +1691,12 @@ function updateClock(force = false) {
 
 function refreshTimeline(resetPosition = false) {
   const visibleTracks = tracks.filter((track) => track.visible);
+  const hasStaticTracks = visibleTracks.some(
+    (track) => track.relativePlaybackUnavailable && !canPlaybackTrack(track),
+  );
+  const hasAbsoluteUnsyncedTracks =
+    mode === "absolute" &&
+    visibleTracks.some((track) => track.relativePlaybackUnavailable && canPlaybackTrack(track));
   const bounds = getTimelineBounds();
   if (!bounds || !Number.isFinite(bounds.end) || bounds.end <= bounds.start) {
     pause();
@@ -1552,7 +1712,9 @@ function refreshTimeline(resetPosition = false) {
         ? "Select at least one participant to enable playback."
         : visibleTracks.some((track) => track.error)
           ? "One or more selected tracks could not be loaded. See participant details."
-          : "Add timing.start and timing.durationSeconds for untimed tracks in the track manifest to enable playback.";
+          : hasStaticTracks
+            ? "Routes without usable timing or a relative start are shown as full tracks with racer markers at their ends; they are not played back."
+            : "Add timing.start and timing.durationSeconds for untimed tracks in the track manifest to enable playback.";
     updateMap(true);
     return;
   }
@@ -1570,11 +1732,29 @@ function refreshTimeline(resetPosition = false) {
   if (resetPosition || currentTime < rangeStart || currentTime > rangeEnd) {
     currentTime = mode === "relative" ? 0 : rangeStart;
   }
-  ui.status.textContent = visibleTracks.some((track) => track.error)
-    ? "One or more tracks could not be loaded. See participant details."
-    : visibleTracks.some((track) => !track.timingReady)
-      ? "All routes are shown. Add timing.start and timing.durationSeconds in the track manifest to include untimed tracks in playback."
-      : "";
+  const statusMessages = [];
+  if (visibleTracks.some((track) => track.error)) {
+    statusMessages.push("One or more tracks could not be loaded. See participant details.");
+  }
+  if (hasAbsoluteUnsyncedTracks) {
+    statusMessages.push(
+      "Routes without a relative start are playing in Absolute mode for inspection; they are excluded from leaderboard and completion results.",
+    );
+  }
+  if (hasStaticTracks) {
+    statusMessages.push(
+      "Routes without usable timing or a relative start remain static with racer markers at their ends.",
+    );
+  }
+  if (!hasAbsoluteUnsyncedTracks && !hasStaticTracks && visibleTracks.some((track) => !track.timingReady)) {
+    statusMessages.push(
+      "All routes are shown. Add timing.start and timing.durationSeconds in the track manifest to include untimed tracks in playback.",
+    );
+  }
+  if (visibleTracks.some((track) => (track.routeAudit?.errors?.length ?? 0) > 0)) {
+    statusMessages.push("Route audit issues are shown in participant details and do not block timed playback.");
+  }
+  ui.status.textContent = statusMessages.join(" ");
   updateClock(true);
   updateMap(true);
 }
@@ -1620,7 +1800,14 @@ function setSpeedLabel() {
 
 function setDefaultPlaybackSpeed() {
   const durations = tracks
-    .filter((track) => track.timingReady && !track.error)
+    .filter(
+      (track) =>
+        track.timingReady &&
+        !track.error &&
+        track.completionCalculated &&
+        track.finished &&
+        Number.isFinite(track.completionDuration),
+    )
     .map((track) => track.completionDuration)
     .sort((first, second) => first - second);
   if (durations.length === 0) return;
@@ -1690,14 +1877,23 @@ async function loadTrack(definition) {
   }
   setTrackNamePinned(track, ui.pinNames.checked);
   track.card = trackCard(track);
+  if (!track.error) setTrackTimes(track);
+  track.relativePlaybackUnavailable = !track.timingReady;
   if (track.error) setTrackError(track, track.error);
-  else setTrackTimes(track);
+  else if (track.relativePlaybackUnavailable) setTrackTimes(track);
+  setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
 }
 
 function sortParticipantList() {
   const sortedTracks = [...tracks].sort((first, second) => {
+    if (first.relativePlaybackUnavailable !== second.relativePlaybackUnavailable) {
+      return first.relativePlaybackUnavailable ? 1 : -1;
+    }
+    if (first.completionCalculated !== second.completionCalculated) {
+      return first.completionCalculated ? -1 : 1;
+    }
     if (first.timingReady !== second.timingReady) return first.timingReady ? -1 : 1;
-    if (first.timingReady) {
+    if (first.timingReady && !first.relativePlaybackUnavailable) {
       if (first.finished !== second.finished) return first.finished ? -1 : 1;
       const durationDifference = first.finished
         ? first.completionDuration - second.completionDuration
@@ -1771,7 +1967,7 @@ document.addEventListener("keydown", (event) => {
 });
 ui.showFullTrack.addEventListener("change", () => {
   for (const track of tracks) {
-    setLayerVisibility(track.fullLine, track.visible && ui.showFullTrack.checked);
+    setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
   }
 });
 ui.pinNames.addEventListener("change", () => {
@@ -1804,6 +2000,9 @@ ui.mode.addEventListener("change", () => {
   const progress = rangeEnd > rangeStart ? (currentTime - rangeStart) / (rangeEnd - rangeStart) : 0;
   mode = ui.mode.value;
   updateSyncLineControls();
+  for (const track of tracks) {
+    setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
+  }
   const bounds = getTimelineBounds();
   if (bounds) currentTime = bounds.start + progress * (bounds.end - bounds.start);
   refreshTimeline();
@@ -1817,7 +2016,7 @@ async function initialize() {
     const viewState = resolveViewSelection(catalog);
     populateViewControls(catalog);
     bindViewControls();
-    const manifest = await loadTrackManifest();
+    const manifest = await loadTrackManifest(catalog);
     const shareState = readShareState(manifest);
     if (viewSelection.kind === "racer") {
       mode = DEFAULT_MODE;
@@ -1839,7 +2038,6 @@ async function initialize() {
       triangulationContext = createTwoCenterContext(coursePoints, defaultSyncLine);
     }
     for (const track of tracks) calculateTrackCompletion(track, defaultSyncLine);
-    sortParticipantList();
     ui.toggleTrackDetails.disabled = false;
     if (shareState.participantNames) {
       for (const track of tracks) {
@@ -1856,6 +2054,7 @@ async function initialize() {
       renderer: markerRenderer,
     });
     setSyncLine(shareState.syncLine);
+    sortParticipantList();
     for (const track of tracks) {
       if (!track.visible) syncTrackVisibility(track);
     }

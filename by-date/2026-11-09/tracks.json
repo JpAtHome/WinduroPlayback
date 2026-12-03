@@ -9,7 +9,8 @@
       "discipline": "Windsurf",
       "file": "Dan_O.gpx",
       "gear": "Kona longboard and 6.3",
-      "color": "#ff00a3"
+      "color": "#ff00a3",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Eric H",
@@ -23,7 +24,8 @@
       "discipline": "Windsurf",
       "file": "James_K.gpx",
       "gear": "Mistral One Design and 5.8",
-      "color": "#ff7297"
+      "color": "#ff7297",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Jon P",
@@ -39,7 +41,8 @@
       "file": "John_McC.gpx",
       "gear": "Mistral Superlight 2 and 7.6",
       "color": "#e36a2d",
-      "secondaryColor": "#57bcf1"
+      "secondaryColor": "#57bcf1",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Troy V",
@@ -47,7 +50,8 @@
       "file": "Troy_V.gpx",
       "gear": "Formula board and 8.5",
       "color": "#00c853",
-      "secondaryColor": "#e53935"
+      "secondaryColor": "#e53935",
+      "stopTime": "2026-11-08T12:52:16-08:00"
     },
     {
       "name": "Maddy F",
@@ -56,7 +60,8 @@
       "gear": "Fanatic Bat and 5.2 Ezzy Legacy",
       "color": "#7AB362",
       "secondaryColor": "#CBE018",
-      "startTime": "2026-11-08T17:25:53.000Z"
+      "startTime": "2026-11-08T17:25:53.000Z",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Nikolay B",
@@ -64,14 +69,17 @@
       "file": "Nikolay_B.gpx",
       "gear": "Windfoil and 7.0",
       "color": "#f04444",
-      "secondaryColor": "#009bf5"
+      "secondaryColor": "#009bf5",
+      "startAtFirstRecordedPoint": true,
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Dean P",
       "discipline": "Windfoil",
       "file": "Dean P.gpx",
       "gear": "135L JP windsurf foil board and 7.8m ePace",
-      "color": "#dddddd"
+      "color": "#dddddd",
+      "stopTime": "2026-11-08T13:04:34-08:00"
     },
     {
       "name": "Greg M",
@@ -86,7 +94,8 @@
       "discipline": "Windfoil",
       "file": "Plamen_P.gpx",
       "gear": "Starboard IQ foil board and 1000/115++/255 and 7.0",
-      "color": "#1bdac7"
+      "color": "#1bdac7",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Sevena S",
@@ -125,7 +134,8 @@
       "file": "Stefan_K.gpx",
       "gear": "1994 F2 Lightning World Cap Race, 8.5 Neil Pryde V8",
       "color": "#4169e1",
-      "secondaryColor": "#d3d3d3"
+      "secondaryColor": "#d3d3d3",
+      "stopTime": "2026-11-08T12:34:17-08:00"
     },
     {
       "name": "Ryan Z",
@@ -137,7 +147,8 @@
         "start": "2026-11-08T09:45:00-08:00",
         "durationSeconds": 6500
       },
-      "startTime": "2026-11-08T17:45:00.000Z"
+      "startTime": "2026-11-08T17:45:00.000Z",
+      "finishAtLastRecordedPoint": true
     },
     {
       "name": "Stasi B",
