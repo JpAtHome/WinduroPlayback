@@ -6,16 +6,23 @@ import json
 import re
 import shutil
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from validate_tracks import audit_track_route
+from validate_tracks import audit_track_route, read_gpx_points, resolve_track_gpx_path
 
 
 ROOT = Path(__file__).resolve().parents[1]
 BY_DATE_DIR = ROOT / "by-date"
 GENERATED_DIR = ROOT / "generated"
 BY_RACER_DIR = GENERATED_DIR / "by-racer"
+TRACKS_DIR = GENERATED_DIR / "tracks"
 CATALOG_PATH = GENERATED_DIR / "catalog.json"
+# Keep in sync with COMPACT_TRACK_VERSION in app.js.
+COMPACT_TRACK_VERSION = 1
+# Coordinates are stored as integers in units of 1e-7 degrees (about 1 cm).
+COORDINATE_SCALE = 10_000_000
+UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 COLORS_PATH = ROOT / "colors.js"
 DATE_FOLDER_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -205,6 +212,79 @@ def build_by_racer_manifests(events, colors):
     return manifests
 
 
+def delta_encode(values):
+    encoded = []
+    previous = 0
+    for value in values:
+        encoded.append(value - previous)
+        previous = value
+    return encoded
+
+
+def build_compact_track(gpx_path):
+    """Encode a GPX file as delta-encoded integer arrays for app.js.
+
+    Unusable files produce an error payload so playback can report the problem for that track.
+    """
+    try:
+        points, point_times = read_gpx_points(gpx_path)
+    except ValueError as error:
+        return {"version": COMPACT_TRACK_VERSION, "error": str(error)}
+
+    timed_count = sum(point_time is not None for point_time in point_times)
+    time_ms = None
+    if timed_count:
+        if timed_count != len(point_times):
+            return {
+                "version": COMPACT_TRACK_VERSION,
+                "error": (
+                    "Only some track points have timestamps. Export a complete timed GPX "
+                    "or use a file with no timestamps."
+                ),
+            }
+        time_ms = [(point_time - UNIX_EPOCH) // timedelta(milliseconds=1) for point_time in point_times]
+        if any(later < earlier for earlier, later in zip(time_ms, time_ms[1:])):
+            return {"version": COMPACT_TRACK_VERSION, "error": "Track timestamps must be in chronological order."}
+        if time_ms[-1] <= time_ms[0]:
+            return {"version": COMPACT_TRACK_VERSION, "error": "Track timestamps must span a positive duration."}
+
+    return {
+        "version": COMPACT_TRACK_VERSION,
+        "coordinateScale": COORDINATE_SCALE,
+        "lat": delta_encode([round(latitude * COORDINATE_SCALE) for latitude, _ in points]),
+        "lon": delta_encode([round(longitude * COORDINATE_SCALE) for _, longitude in points]),
+        "timeMs": delta_encode(time_ms) if time_ms is not None else None,
+    }
+
+
+def build_compact_tracks(events):
+    """Map each referenced GPX file to its compact payload, keyed by path relative to TRACKS_DIR."""
+    compact_tracks = {}
+    for event in events:
+        manifest_path = event["dir"] / "tracks.json"
+        for track in event["tracks"]:
+            gpx_path = resolve_track_gpx_path(track.get("file"), manifest_path)
+            if gpx_path is None or not gpx_path.is_file():
+                continue
+            relative_path = Path(gpx_path.parent.name) / f"{gpx_path.stem}.json"
+            if relative_path not in compact_tracks:
+                compact_tracks[relative_path] = build_compact_track(gpx_path)
+    return compact_tracks
+
+
+def compact_track_text(payload):
+    return json.dumps(payload, separators=(",", ":")) + "\n"
+
+
+def write_compact_tracks(compact_tracks):
+    if TRACKS_DIR.exists():
+        shutil.rmtree(TRACKS_DIR)
+    for relative_path, payload in compact_tracks.items():
+        path = TRACKS_DIR / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(compact_track_text(payload), encoding="utf-8")
+
+
 def write_catalog(catalog):
     CATALOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     CATALOG_PATH.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
@@ -230,12 +310,12 @@ def main():
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Exit with status 1 if generated/catalog.json or generated/by-racer output is out of date.",
+        help="Exit with status 1 if generated/catalog.json, generated/by-racer, or generated/tracks output is out of date.",
     )
     parser.add_argument(
         "--check-catalog-only",
         action="store_true",
-        help="With --check, only verify generated/catalog.json (skip by-racer output).",
+        help="With --check, only verify generated/catalog.json (skip by-racer and compact track output).",
     )
     args = parser.parse_args()
 
@@ -252,6 +332,7 @@ def main():
     )
     catalog = build_catalog(events, racer_ids)
     manifests = build_by_racer_manifests(events, colors)
+    compact_tracks = build_compact_tracks(events)
 
     if args.check:
         stale = False
@@ -310,18 +391,41 @@ def main():
                 )
                 stale = True
 
+        for relative_path, payload in compact_tracks.items():
+            path = TRACKS_DIR / relative_path
+            if not path.is_file() or path.read_text(encoding="utf-8") != compact_track_text(payload):
+                print(
+                    f"update_tracks check failed: {path.relative_to(ROOT)} is missing or stale; "
+                    "run scripts/update_tracks.py.",
+                    file=sys.stderr,
+                )
+                stale = True
+        if TRACKS_DIR.is_dir():
+            extra = {
+                path.relative_to(TRACKS_DIR) for path in TRACKS_DIR.rglob("*.json")
+            } - set(compact_tracks)
+            if extra:
+                print(
+                    "update_tracks check failed: unexpected compact track files: "
+                    f"{', '.join(sorted(str(path) for path in extra))}.",
+                    file=sys.stderr,
+                )
+                stale = True
+
         if stale:
             sys.exit(1)
         print(
-            f"Catalog and by-racer output are up to date for {len(events)} events and {len(racer_ids)} racers.",
+            f"Catalog, by-racer, and compact track output are up to date for {len(events)} events "
+            f"and {len(racer_ids)} racers.",
         )
         return 0
 
     write_catalog(catalog)
     write_by_racer(manifests)
+    write_compact_tracks(compact_tracks)
     print(
-        f"Wrote generated/catalog.json and {len(racer_ids)} generated/by-racer folders for "
-        f"{len(events)} events.",
+        f"Wrote generated/catalog.json, {len(racer_ids)} generated/by-racer folders, and "
+        f"{len(compact_tracks)} generated/tracks files for {len(events)} events.",
     )
     return 0
 
