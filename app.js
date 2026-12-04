@@ -1,3 +1,47 @@
+// Opt-in load-time instrumentation: add ?perf to the URL, then read the
+// console table or window.__perf. Does nothing without the flag.
+const PERF = new URLSearchParams(window.location.search).has("perf");
+const longTasks = [];
+if (PERF && PerformanceObserver.supportedEntryTypes?.includes("longtask")) {
+  new PerformanceObserver((list) => longTasks.push(...list.getEntries()))
+    .observe({ type: "longtask", buffered: true });
+}
+
+function perfMark(name) {
+  if (PERF) performance.mark(name);
+}
+
+function perfMeasure(name, start, end) {
+  if (PERF) performance.measure(name, start, end);
+}
+
+function reportPerf() {
+  if (!PERF) return;
+  // Everything fetched from the data directories: catalog, manifests, and track files.
+  const dataFiles = performance
+    .getEntriesByType("resource")
+    .filter((entry) => /\/(by-date|generated)\//.test(entry.name));
+  const total = (key) => dataFiles.reduce((sum, entry) => sum + entry[key], 0);
+  const parseMs = performance
+    .getEntriesByType("measure")
+    .filter((entry) => entry.name.startsWith("parse:"))
+    .reduce((sum, entry) => sum + entry.duration, 0);
+  const at = (name) => performance.getEntriesByName(name)[0]?.startTime;
+  const round = (value) => (Number.isFinite(value) ? Math.round(value) : null);
+  const result = {
+    dataFiles: dataFiles.length,
+    transferKB: round(total("transferSize") / 1024),
+    decodedKB: round(total("decodedBodySize") / 1024),
+    parseMs: round(parseMs),
+    firstTrackMs: round(at("first-track")),
+    tracksReadyMs: round(at("tracks-ready")),
+    playbackReadyMs: round(at("playback-ready")),
+    longTaskMs: round(longTasks.reduce((sum, task) => sum + task.duration, 0)),
+  };
+  console.table(result);
+  window.__perf = result;
+}
+
 const CATALOG_URL = new URL("./generated/catalog.json", document.baseURI);
 let trackManifestUrl = null;
 let viewSelection = null;
@@ -1866,7 +1910,16 @@ async function loadTrack(definition) {
   try {
     const response = await fetch(new URL(definition.file, trackManifestUrl));
     if (!response.ok) throw new Error(`Could not load GPX (${response.status} ${response.statusText}).`);
-    const parsed = parseGpx(await response.text());
+    const body = await response.text();
+    const parseLabel = `parse:${definition.name}`;
+    perfMark(`${parseLabel}:start`);
+    let parsed;
+    try {
+      parsed = parseGpx(body);
+    } finally {
+      perfMark(`${parseLabel}:end`);
+      perfMeasure(parseLabel, `${parseLabel}:start`, `${parseLabel}:end`);
+    }
     track.name = definition.name;
     track.sourcePoints = parsed.points;
     track.sourceHasTimestamps = parsed.hasTimestamps;
@@ -1882,6 +1935,7 @@ async function loadTrack(definition) {
   if (track.error) setTrackError(track, track.error);
   else if (track.relativePlaybackUnavailable) setTrackTimes(track);
   setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
+  perfMark("first-track");
 }
 
 function sortParticipantList() {
@@ -2030,7 +2084,9 @@ async function initialize() {
     defaultSyncLine = copySyncLine(manifest.syncLine);
     const definitions = manifest.tracks;
     ui.trackCount.textContent = String(definitions.length);
+    perfMark("tracks-start");
     await Promise.all(definitions.map((definition) => loadTrack(definition)));
+    perfMark("tracks-ready");
     const coursePoints = tracks
       .filter((track) => !track.error && track.points.length > 0)
       .flatMap((track) => track.points);
@@ -2064,6 +2120,8 @@ async function initialize() {
     shareStateReady = true;
     refreshTimeline(true);
     updateShareUrl();
+    perfMark("playback-ready");
+    reportPerf();
     const warnings = [viewState.warning, shareState.warning].filter(Boolean).join(" ");
     if (warnings) {
       ui.status.textContent = [ui.status.textContent, warnings].filter(Boolean).join(" ");
