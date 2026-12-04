@@ -43,8 +43,6 @@ function reportPerf() {
 }
 
 const CATALOG_URL = new URL("./generated/catalog.json", document.baseURI);
-// Keep in sync with COMPACT_TRACK_VERSION in scripts/update_tracks.py.
-const COMPACT_TRACK_VERSION = 1;
 let trackManifestUrl = null;
 let viewSelection = null;
 let urlSpecifiesView = false;
@@ -256,66 +254,50 @@ function detectGpsDropouts(points, nominalSampleSeconds) {
   return holds;
 }
 
-function decodeDeltas(values, label) {
-  if (!Array.isArray(values)) throw new Error(`Track data is missing ${label}.`);
-  const decoded = new Array(values.length);
-  let total = 0;
-  for (let index = 0; index < values.length; index += 1) {
-    if (!Number.isInteger(values[index])) throw new Error(`Track data contains an invalid ${label} value.`);
-    total += values[index];
-    decoded[index] = total;
-  }
-  return decoded;
-}
-
-// Decodes the per-track files written by scripts/update_tracks.py (build_compact_track).
-function decodeCompactTrack(data) {
-  if (!data || data.version !== COMPACT_TRACK_VERSION) {
-    throw new Error("Track data is out of date; run scripts/update_tracks.py.");
-  }
-  if (typeof data.error === "string") throw new Error(data.error);
-  if (!Number.isFinite(data.coordinateScale) || data.coordinateScale <= 0) {
-    throw new Error("Track data has an invalid coordinate scale.");
+function parseGpx(xmlText) {
+  const documentXml = new DOMParser().parseFromString(xmlText, "application/xml");
+  if (documentXml.querySelector("parsererror")) {
+    throw new Error("The file is not valid XML.");
   }
 
-  const latitudes = decodeDeltas(data.lat, "latitude");
-  const longitudes = decodeDeltas(data.lon, "longitude");
-  const times = data.timeMs === null ? null : decodeDeltas(data.timeMs, "timestamp");
-  if (longitudes.length !== latitudes.length || (times && times.length !== latitudes.length)) {
-    throw new Error("Track data has mismatched point arrays.");
-  }
-  if (latitudes.length < 2) {
+  const pointElements = [...documentXml.getElementsByTagNameNS("*", "trkpt")];
+  if (pointElements.length < 2) {
     throw new Error("The GPX file must contain at least two track points.");
   }
 
-  const points = latitudes.map((latitude, index) => {
-    const lat = latitude / data.coordinateScale;
-    const lon = longitudes[index] / data.coordinateScale;
-    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+  const points = pointElements.map((element) => {
+    const lat = Number(element.getAttribute("lat"));
+    const lon = Number(element.getAttribute("lon"));
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
       throw new Error("The GPX file contains an invalid latitude or longitude.");
     }
-    return { lat, lon, timestamp: times ? times[index] / 1000 : null };
+
+    const timeElement = [...element.children].find((child) => child.localName === "time");
+    const timestamp = timeElement ? Date.parse(timeElement.textContent) / 1000 : null;
+    if (timeElement && !Number.isFinite(timestamp)) {
+      throw new Error("The GPX file contains an invalid timestamp.");
+    }
+
+    return { lat, lon, timestamp };
   });
 
-  if (times) {
-    for (let index = 1; index < times.length; index += 1) {
-      if (times[index] < times[index - 1]) {
+  const timestampCount = points.filter((point) => point.timestamp !== null).length;
+  if (timestampCount > 0 && timestampCount !== points.length) {
+    throw new Error("Only some track points have timestamps. Export a complete timed GPX or use a file with no timestamps.");
+  }
+
+  if (timestampCount === points.length) {
+    for (let index = 1; index < points.length; index += 1) {
+      if (points[index].timestamp < points[index - 1].timestamp) {
         throw new Error("Track timestamps must be in chronological order.");
       }
     }
-    if (times[times.length - 1] <= times[0]) {
+    if (points[points.length - 1].timestamp <= points[0].timestamp) {
       throw new Error("Track timestamps must span a positive duration.");
     }
   }
 
-  return { points, hasTimestamps: times !== null };
-}
-
-function compactTrackUrl(file) {
-  const gpxUrl = new URL(file, trackManifestUrl);
-  const match = gpxUrl.pathname.match(/\/by-date\/(\d{4}-\d{2}-\d{2})\/([^/]+)\.gpx$/i);
-  if (!match) throw new Error("Track files must be GPX files in a by-date event folder.");
-  return new URL(`./generated/tracks/${match[1]}/${match[2]}.json`, document.baseURI);
+  return { points, hasTimestamps: timestampCount === points.length };
 }
 
 function isAllowedTrackFileReference(file) {
@@ -1926,14 +1908,14 @@ async function loadTrack(definition) {
     keyboard: false,
   }).addTo(map);
   try {
-    const response = await fetch(compactTrackUrl(definition.file));
-    if (!response.ok) throw new Error(`Could not load track data (${response.status} ${response.statusText}).`);
+    const response = await fetch(new URL(definition.file, trackManifestUrl));
+    if (!response.ok) throw new Error(`Could not load GPX (${response.status} ${response.statusText}).`);
     const body = await response.text();
     const parseLabel = `parse:${definition.name}`;
     perfMark(`${parseLabel}:start`);
     let parsed;
     try {
-      parsed = decodeCompactTrack(JSON.parse(body));
+      parsed = parseGpx(body);
     } finally {
       perfMark(`${parseLabel}:end`);
       perfMeasure(parseLabel, `${parseLabel}:start`, `${parseLabel}:end`);

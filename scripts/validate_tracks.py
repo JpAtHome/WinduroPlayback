@@ -170,22 +170,20 @@ def find_crossings(points, timestamps, sync_line):
     ]
 
 
-def read_gpx_points(path):
-    """Return the track points of a GPX file as (latitude, longitude) pairs and per-point datetimes.
-
-    A point's datetime is None when its time is missing or invalid. Raises ValueError with a
-    user-facing message when the file cannot be read as a GPX track.
-    """
+def load_route_data(track, manifest_path):
+    path = resolve_track_gpx_path(track.get("file"), manifest_path)
+    if path is None or not path.is_file():
+        return None
     try:
         root = ET.parse(path).getroot()
-    except (OSError, ET.ParseError) as error:
-        raise ValueError("The file is not valid XML.") from error
+    except (OSError, ET.ParseError):
+        return None
     if local_name(root.tag) != "gpx":
-        raise ValueError("The file must have a GPX root element.")
+        return None
 
     point_elements = [element for element in root.iter() if local_name(element.tag) == "trkpt"]
     if len(point_elements) < 2:
-        raise ValueError("The GPX file must contain at least two track points.")
+        return None
     points = []
     point_times = []
     for element in point_elements:
@@ -197,22 +195,11 @@ def read_gpx_points(path):
             or not -90 <= latitude <= 90
             or not -180 <= longitude <= 180
         ):
-            raise ValueError("The GPX file contains an invalid latitude or longitude.")
+            return None
         points.append((latitude, longitude))
         time_element = next((child for child in element if local_name(child.tag) == "time"), None)
-        point_times.append(parse_iso_datetime(time_element.text if time_element is not None else None))
-    return points, point_times
-
-
-def load_route_data(track, manifest_path):
-    path = resolve_track_gpx_path(track.get("file"), manifest_path)
-    if path is None or not path.is_file():
-        return None
-    try:
-        points, parsed_times = read_gpx_points(path)
-    except ValueError:
-        return None
-    point_times = [parsed_time.timestamp() if parsed_time else None for parsed_time in parsed_times]
+        parsed_time = parse_iso_datetime(time_element.text if time_element is not None else None)
+        point_times.append(parsed_time.timestamp() if parsed_time else None)
 
     timed_count = sum(value is not None for value in point_times)
     if timed_count == len(points):
