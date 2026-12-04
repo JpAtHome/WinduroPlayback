@@ -34,10 +34,8 @@
       "name": "Jon P",
       "discipline": "Windsurf",
       "file": "Jon_P.gpx",
-      "gear": "Equipe 7.5m Retro",
-      "color": "#f5d400",
-      "startAtFirstRecordedPoint": true,
-      "finishAtLastRecordedPoint": true
+      "gear": "Equipe longboard and 7.5 Retro",
+      "color": "#f5d400"
     },
     {
       "name": "Mark D",
