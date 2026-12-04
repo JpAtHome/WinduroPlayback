@@ -28,6 +28,58 @@ def write_gpx(path, points):
 
 
 class RouteAuditTests(unittest.TestCase):
+    def test_pacific_standard_time_date_conversion_uses_fixed_utc_offset(self):
+        before_midnight = validate_tracks.parse_iso_datetime("2023-09-04T07:59:59Z").timestamp()
+        after_midnight = validate_tracks.parse_iso_datetime("2023-09-04T08:00:00Z").timestamp()
+
+        self.assertEqual(validate_tracks.pacific_date_from_epoch(before_midnight).isoformat(), "2023-09-03")
+        self.assertEqual(validate_tracks.pacific_date_from_epoch(after_midnight).isoformat(), "2023-09-04")
+
+    def test_manifest_rejects_audited_start_on_a_different_pacific_date(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event_dir = root / "by-date" / "2023-09-04"
+            event_dir.mkdir(parents=True)
+            write_gpx(
+                event_dir / "racer.gpx",
+                [
+                    (0.001, 0, "2023-09-04T06:55:00Z"),
+                    (0.002, 0, "2023-09-04T07:30:00Z"),
+                ],
+            )
+            manifest_path = event_dir / "tracks.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "syncLine": {"start": SYNC_LINE[0], "end": SYNC_LINE[1]},
+                        "tracks": [
+                            {
+                                "name": "Racer",
+                                "file": "racer.gpx",
+                                "discipline": "Windsurf",
+                                "color": "#59d5ff",
+                                "startAtFirstRecordedPoint": True,
+                                "finishAtLastRecordedPoint": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with patch.object(validate_tracks, "ROOT", root):
+                strict_errors = validate_tracks.validate_manifest(manifest_path)
+                audit_reports = []
+                non_strict_errors = validate_tracks.validate_manifest(
+                    manifest_path,
+                    strict=False,
+                    audit_reports=audit_reports,
+                )
+
+        self.assertTrue(any("audited start falls on 2023-09-03" in error for error in strict_errors))
+        self.assertEqual(non_strict_errors, [])
+        self.assertTrue(any("audited start falls on 2023-09-03" in issue for issue in audit_reports[0]["errors"]))
+
     def test_find_crossings_interpolates_time(self):
         crossings = validate_tracks.find_crossings(
             [(-0.001, 0), (0.001, 0)],
