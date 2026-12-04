@@ -3,7 +3,7 @@ import math
 import re
 import sys
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -17,6 +17,7 @@ DISCIPLINES = {"Windsurf", "Windfoil", "Wingfoil", "Parawing", "Formula"}
 EARTH_RADIUS_METERS = 6_371_000
 MIN_FINISH_AFTER_START_SECONDS = 30 * 60
 DATE_FOLDER_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+PACIFIC_TIME_ZONE = timezone(timedelta(hours=-8), name="PST")
 BY_RACER_GPX_PATTERN = re.compile(
     r"^\.\./\.\./\.\./by-date/(\d{4}-\d{2}-\d{2})/([^/\\]+\.gpx)$",
     re.IGNORECASE,
@@ -35,6 +36,39 @@ def parse_iso_datetime(value):
     except ValueError:
         return None
     return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
+
+
+def pacific_date_from_epoch(timestamp):
+    if not is_number(timestamp):
+        return None
+    try:
+        return datetime.fromtimestamp(timestamp, timezone.utc).astimezone(PACIFIC_TIME_ZONE).date()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def event_date_for_manifest(manifest_path):
+    if manifest_path.parent.parent.name != BY_DATE_DIR.name:
+        return None
+    event_date = manifest_path.parent.name
+    if not DATE_FOLDER_PATTERN.fullmatch(event_date):
+        return None
+    try:
+        return datetime.strptime(event_date, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def route_start_date_issue(route_audit, event_date):
+    if event_date is None:
+        return None
+    start_date = pacific_date_from_epoch(route_audit.get("startEpochSeconds"))
+    if start_date is None or start_date == event_date:
+        return None
+    return (
+        f"{route_audit.get('label', 'Route')}: audited start falls on {start_date.isoformat()} "
+        f"in PST (UTC-08:00), but the event folder is dated {event_date.isoformat()}."
+    )
 
 
 def local_name(tag):
@@ -672,6 +706,7 @@ def validate_track_file(track, label, timing, has_timing_metadata, manifest_path
 def validate_manifest(manifest_path, strict=True, audit_reports=None):
     errors = []
     label_prefix = str(manifest_path.relative_to(ROOT))
+    expected_event_date = event_date_for_manifest(manifest_path)
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -826,6 +861,16 @@ def validate_manifest(manifest_path, strict=True, audit_reports=None):
 
         if parsed_sync_line is not None:
             route_audit = audit_track_route(track, manifest_path, parsed_sync_line, track_label)
+            date_issue = route_start_date_issue(route_audit, expected_event_date)
+            if date_issue:
+                route_audit["errors"].append(date_issue)
+                route_audit["recommendations"].append(
+                    f"{track_label}: move the event to by-date/"
+                    f"{pacific_date_from_epoch(route_audit['startEpochSeconds']).isoformat()}/ "
+                    "if this PST start date is correct."
+                )
+                route_audit["checks"]["start"]["status"] = "needs-review"
+                route_audit["checks"]["start"]["issues"].append(date_issue)
             if audit_reports is not None:
                 audit_reports.append(route_audit)
             if strict:
@@ -914,12 +959,13 @@ def validate(by_date_only=False, strict=True):
     racer_count = 0 if by_date_only else sum(1 for _ in BY_RACER_DIR.glob("*/tracks.json")) if BY_RACER_DIR.is_dir() else 0
     if by_date_only:
         print(
-            f"Validated catalog, {manifest_count} event manifests, sync lines, colors, and GPX data.",
+            f"Validated catalog, {manifest_count} event manifests, sync lines, colors, GPX data, "
+            "and Pacific race dates.",
         )
     else:
         print(
             f"Validated catalog, {manifest_count} event manifests, {racer_count} racer manifests, "
-            "sync lines, colors, and GPX data.",
+            "sync lines, colors, GPX data, and Pacific race dates.",
         )
     return 0
 
