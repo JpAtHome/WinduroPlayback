@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import re
 import shutil
 import sys
@@ -121,7 +122,56 @@ def build_catalog(events, racer_ids):
         "dates": [{"id": event["id"], "label": event["label"]} for event in events],
         "racers": [{"id": racer_id, "label": racer_label(racer_id)} for racer_id in racer_ids],
         "routeAudits": route_audits,
+        "records": build_records(events, route_audits),
     }
+
+
+def build_records(events, route_audits):
+    records = []
+    for event in events:
+        for track in event["tracks"]:
+            racer_id = track_file_stem(track)
+            if not racer_id:
+                continue
+
+            audit = route_audits.get(f'{event["id"]}/{racer_id}')
+            if not audit or audit.get("status") != "finished":
+                continue
+
+            start = audit.get("startEpochSeconds")
+            finish = audit.get("finishEpochSeconds")
+            if (
+                not isinstance(start, (int, float))
+                or isinstance(start, bool)
+                or not math.isfinite(start)
+                or not isinstance(finish, (int, float))
+                or isinstance(finish, bool)
+                or not math.isfinite(finish)
+                or finish <= start
+            ):
+                raise ValueError(
+                    f'Finished route audit {event["id"]}/{racer_id} is missing valid completion timing.'
+                )
+
+            name = track.get("name")
+            if not isinstance(name, str) or not name.strip():
+                name = racer_label(racer_id)
+
+            records.append(
+                {
+                    "date": event["id"],
+                    "dateLabel": event["label"],
+                    "racerId": racer_id,
+                    "name": name.strip(),
+                    "discipline": track.get("discipline"),
+                    "durationSeconds": finish - start,
+                }
+            )
+
+    records.sort(key=lambda record: record["name"].casefold())
+    records.sort(key=lambda record: record["date"], reverse=True)
+    records.sort(key=lambda record: record["durationSeconds"])
+    return records
 
 
 def build_by_racer_manifests(events, colors):
