@@ -500,6 +500,17 @@ class RouteAuditTests(unittest.TestCase):
         self.assertNotIn("completionDurationSeconds", audit)
         self.assertNotIn("durationSeconds", audit["checks"]["completionTime"])
         self.assertEqual(audit["errors"], [])
+        self.assertEqual(
+            {
+                "date": "2024-01-01",
+                "dateLabel": "01-01-2024",
+                "racerId": "Racer",
+                "name": "Racer",
+                "discipline": None,
+                "durationSeconds": 3000.0,
+            },
+            catalog["records"][0],
+        )
 
 
 if __name__ == "__main__":
