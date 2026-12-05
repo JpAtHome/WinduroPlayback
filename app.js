@@ -43,6 +43,8 @@ function reportPerf() {
 }
 
 const CATALOG_URL = new URL("./generated/catalog.json", document.baseURI);
+// Add ?usegpx to the URL to load the canonical GPX files instead of the compact JSON copies.
+const USE_GPX = new URLSearchParams(window.location.search).has("usegpx");
 // Keep in sync with COMPACT_TRACK_VERSION in scripts/update_tracks.py.
 const COMPACT_TRACK_VERSION = 1;
 let trackManifestUrl = null;
@@ -256,6 +258,52 @@ function detectGpsDropouts(points, nominalSampleSeconds) {
   return holds;
 }
 
+function parseGpx(xmlText) {
+  const documentXml = new DOMParser().parseFromString(xmlText, "application/xml");
+  if (documentXml.querySelector("parsererror")) {
+    throw new Error("The file is not valid XML.");
+  }
+
+  const pointElements = [...documentXml.getElementsByTagNameNS("*", "trkpt")];
+  if (pointElements.length < 2) {
+    throw new Error("The GPX file must contain at least two track points.");
+  }
+
+  const points = pointElements.map((element) => {
+    const lat = Number(element.getAttribute("lat"));
+    const lon = Number(element.getAttribute("lon"));
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+      throw new Error("The GPX file contains an invalid latitude or longitude.");
+    }
+
+    const timeElement = [...element.children].find((child) => child.localName === "time");
+    const timestamp = timeElement ? Date.parse(timeElement.textContent) / 1000 : null;
+    if (timeElement && !Number.isFinite(timestamp)) {
+      throw new Error("The GPX file contains an invalid timestamp.");
+    }
+
+    return { lat, lon, timestamp };
+  });
+
+  const timestampCount = points.filter((point) => point.timestamp !== null).length;
+  if (timestampCount > 0 && timestampCount !== points.length) {
+    throw new Error("Only some track points have timestamps. Export a complete timed GPX or use a file with no timestamps.");
+  }
+
+  if (timestampCount === points.length) {
+    for (let index = 1; index < points.length; index += 1) {
+      if (points[index].timestamp < points[index - 1].timestamp) {
+        throw new Error("Track timestamps must be in chronological order.");
+      }
+    }
+    if (points[points.length - 1].timestamp <= points[0].timestamp) {
+      throw new Error("Track timestamps must span a positive duration.");
+    }
+  }
+
+  return { points, hasTimestamps: timestampCount === points.length };
+}
+
 function decodeDeltas(values, label) {
   if (!Array.isArray(values)) throw new Error(`Track data is missing ${label}.`);
   const decoded = new Array(values.length);
@@ -412,7 +460,7 @@ function populateViewControls(catalog) {
 function navigateWithViewParams({ date, racer }) {
   const url = new URL(window.location.origin + window.location.pathname);
   const current = new URLSearchParams(window.location.search);
-  for (const key of ["sync", "participants"]) {
+  for (const key of ["sync", "participants", "usegpx"]) {
     if (current.has(key)) url.searchParams.set(key, current.get(key));
   }
   if (racer) {
@@ -1926,14 +1974,17 @@ async function loadTrack(definition) {
     keyboard: false,
   }).addTo(map);
   try {
-    const response = await fetch(compactTrackUrl(definition.file));
-    if (!response.ok) throw new Error(`Could not load track data (${response.status} ${response.statusText}).`);
+    const response = await fetch(USE_GPX ? new URL(definition.file, trackManifestUrl) : compactTrackUrl(definition.file));
+    if (!response.ok) {
+      const source = USE_GPX ? "GPX" : "track data";
+      throw new Error(`Could not load ${source} (${response.status} ${response.statusText}).`);
+    }
     const body = await response.text();
     const parseLabel = `parse:${definition.name}`;
     perfMark(`${parseLabel}:start`);
     let parsed;
     try {
-      parsed = decodeCompactTrack(JSON.parse(body));
+      parsed = USE_GPX ? parseGpx(body) : decodeCompactTrack(JSON.parse(body));
     } finally {
       perfMark(`${parseLabel}:end`);
       perfMeasure(parseLabel, `${parseLabel}:start`, `${parseLabel}:end`);
