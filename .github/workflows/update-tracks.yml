@@ -3,7 +3,7 @@ name: Deploy site to GitHub Pages
 on:
   push:
     branches:
-      - perf-optimizations
+      - main
   workflow_dispatch:
 
 concurrency:
