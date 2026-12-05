@@ -45,8 +45,8 @@ function reportPerf() {
 const CATALOG_URL = new URL("./generated/catalog.json", document.baseURI);
 // Add ?usegpx to the URL to load the canonical GPX files instead of the compact JSON copies.
 const USE_GPX = new URLSearchParams(window.location.search).has("usegpx");
-// Keep in sync with COMPACT_TRACK_VERSION in scripts/update_tracks.py.
-const COMPACT_TRACK_VERSION = 1;
+// Compact track coordinates are integers in 1e-7 degrees; keep in sync with COORDINATE_SCALE in scripts/update_tracks.py.
+const COORDINATE_SCALE = 10_000_000;
 let trackManifestUrl = null;
 let viewSelection = null;
 let urlSpecifiesView = false;
@@ -318,13 +318,8 @@ function decodeDeltas(values, label) {
 
 // Decodes the per-track files written by scripts/update_tracks.py (build_compact_track).
 function decodeCompactTrack(data) {
-  if (!data || data.version !== COMPACT_TRACK_VERSION) {
-    throw new Error("Track data is out of date; run scripts/update_tracks.py.");
-  }
+  if (!data || typeof data !== "object") throw new Error("Track data is invalid.");
   if (typeof data.error === "string") throw new Error(data.error);
-  if (!Number.isFinite(data.coordinateScale) || data.coordinateScale <= 0) {
-    throw new Error("Track data has an invalid coordinate scale.");
-  }
 
   const latitudes = decodeDeltas(data.lat, "latitude");
   const longitudes = decodeDeltas(data.lon, "longitude");
@@ -337,8 +332,8 @@ function decodeCompactTrack(data) {
   }
 
   const points = latitudes.map((latitude, index) => {
-    const lat = latitude / data.coordinateScale;
-    const lon = longitudes[index] / data.coordinateScale;
+    const lat = latitude / COORDINATE_SCALE;
+    const lon = longitudes[index] / COORDINATE_SCALE;
     if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
       throw new Error("The GPX file contains an invalid latitude or longitude.");
     }

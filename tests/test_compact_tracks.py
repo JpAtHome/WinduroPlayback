@@ -42,8 +42,7 @@ class CompactTrackTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(payload["version"], update_tracks.COMPACT_TRACK_VERSION)
-        scale = payload["coordinateScale"]
+        scale = update_tracks.COORDINATE_SCALE
         latitudes = [value / scale for value in decode(payload["lat"])]
         longitudes = [value / scale for value in decode(payload["lon"])]
         for actual, expected in zip(latitudes, [47.564709, 47.56471234567891, 47.5648]):
@@ -83,7 +82,7 @@ class CompactTrackTests(unittest.TestCase):
         for text, message in cases.items():
             with self.subTest(message=message):
                 payload = self.build(text)
-                self.assertEqual(set(payload), {"version", "error"})
+                self.assertEqual(set(payload), {"error"})
                 self.assertIn(message, payload["error"])
 
 

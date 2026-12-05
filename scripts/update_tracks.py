@@ -18,9 +18,8 @@ GENERATED_DIR = ROOT / "generated"
 BY_RACER_DIR = GENERATED_DIR / "by-racer"
 TRACKS_DIR = GENERATED_DIR / "tracks"
 CATALOG_PATH = GENERATED_DIR / "catalog.json"
-# Keep in sync with COMPACT_TRACK_VERSION in app.js.
-COMPACT_TRACK_VERSION = 1
 # Coordinates are stored as integers in units of 1e-7 degrees (about 1 cm).
+# Keep in sync with COORDINATE_SCALE in app.js.
 COORDINATE_SCALE = 10_000_000
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 COLORS_PATH = ROOT / "colors.js"
@@ -229,14 +228,13 @@ def build_compact_track(gpx_path):
     try:
         points, point_times = read_gpx_points(gpx_path)
     except ValueError as error:
-        return {"version": COMPACT_TRACK_VERSION, "error": str(error)}
+        return {"error": str(error)}
 
     timed_count = sum(point_time is not None for point_time in point_times)
     time_ms = None
     if timed_count:
         if timed_count != len(point_times):
             return {
-                "version": COMPACT_TRACK_VERSION,
                 "error": (
                     "Only some track points have timestamps. Export a complete timed GPX "
                     "or use a file with no timestamps."
@@ -244,13 +242,11 @@ def build_compact_track(gpx_path):
             }
         time_ms = [(point_time - UNIX_EPOCH) // timedelta(milliseconds=1) for point_time in point_times]
         if any(later < earlier for earlier, later in zip(time_ms, time_ms[1:])):
-            return {"version": COMPACT_TRACK_VERSION, "error": "Track timestamps must be in chronological order."}
+            return {"error": "Track timestamps must be in chronological order."}
         if time_ms[-1] <= time_ms[0]:
-            return {"version": COMPACT_TRACK_VERSION, "error": "Track timestamps must span a positive duration."}
+            return {"error": "Track timestamps must span a positive duration."}
 
     return {
-        "version": COMPACT_TRACK_VERSION,
-        "coordinateScale": COORDINATE_SCALE,
         "lat": delta_encode([round(latitude * COORDINATE_SCALE) for latitude, _ in points]),
         "lon": delta_encode([round(longitude * COORDINATE_SCALE) for _, longitude in points]),
         "timeMs": delta_encode(time_ms) if time_ms is not None else None,
