@@ -41,9 +41,9 @@ Use at most one finish field: `finishAtLastRecordedPoint`, `stopTime`, or `compl
 
 ## Event data and manifests
 
-Event data lives in `by-date/YYYY-MM-DD/` (`tracks.json` plus one GPX per racer). Generated playback artifacts live under the gitignored `generated/` directory: `catalog.json` and `by-racer/<racer_id>/` manifests that reference GPX files in `by-date/` (no duplicate GPX copies).
+Event data lives in `by-date/YYYY-MM-DD/` (`tracks.json` plus one GPX per racer). Generated playback artifacts live under the gitignored `generated/` directory: `catalog.json`, `by-racer/<racer_id>/` manifests that reference GPX files in `by-date/`, and `tracks/YYYY-MM-DD/<racer_id>.json` compact copies of each GPX track. The browser loads the compact copies instead of the GPX files. They hold only delta-encoded coordinates and timestamps, so they are much smaller and are served compressed. GPX files in `by-date/` remain the source of truth; add `?usegpx` to the URL to load them directly instead.
 
-Use the **Event** dropdown to load one race day (`?date=YYYY-MM-DD` in the URL). Use **Racer** to compare the same person across events (`?racer=Racer_Id`). Only one of those parameters is used at a time; with no parameter, the most recent event loads. Run `python scripts/update_tracks.py` after checkout and after adding dated folders to generate `generated/catalog.json` and `generated/by-racer/` manifests. Generated racer manifests assign unique primary colors from `colors.js`.
+Use the **Event** dropdown to load one race day (`?date=YYYY-MM-DD` in the URL). Use **Racer** to compare the same person across events (`?racer=Racer_Id`). Only one of those parameters is used at a time; with no parameter, the most recent event loads. Run `python scripts/update_tracks.py` after checkout and after adding dated folders to generate `generated/catalog.json`, `generated/by-racer/` manifests, and `generated/tracks/` compact track data. Generated racer manifests assign unique primary colors from `colors.js`.
 
 Each manifest contains participant details, gear, timing estimates, track colors, and the default sync line. Set `color` and optional `secondaryColor` to six-digit hex values in event manifests; secondary colors appear in participant swatches and marker outlines, while routes stay in the primary color.
 

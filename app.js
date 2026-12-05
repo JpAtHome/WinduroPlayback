@@ -1,4 +1,52 @@
+// Opt-in load-time instrumentation: add ?perf to the URL, then read the
+// console table or window.__perf. Does nothing without the flag.
+const PERF = new URLSearchParams(window.location.search).has("perf");
+const longTasks = [];
+if (PERF && PerformanceObserver.supportedEntryTypes?.includes("longtask")) {
+  new PerformanceObserver((list) => longTasks.push(...list.getEntries()))
+    .observe({ type: "longtask", buffered: true });
+}
+
+function perfMark(name) {
+  if (PERF) performance.mark(name);
+}
+
+function perfMeasure(name, start, end) {
+  if (PERF) performance.measure(name, start, end);
+}
+
+function reportPerf() {
+  if (!PERF) return;
+  // Everything fetched from the data directories: catalog, manifests, and track files.
+  const dataFiles = performance
+    .getEntriesByType("resource")
+    .filter((entry) => /\/(by-date|generated)\//.test(entry.name));
+  const total = (key) => dataFiles.reduce((sum, entry) => sum + entry[key], 0);
+  const parseMs = performance
+    .getEntriesByType("measure")
+    .filter((entry) => entry.name.startsWith("parse:"))
+    .reduce((sum, entry) => sum + entry.duration, 0);
+  const at = (name) => performance.getEntriesByName(name)[0]?.startTime;
+  const round = (value) => (Number.isFinite(value) ? Math.round(value) : null);
+  const result = {
+    dataFiles: dataFiles.length,
+    transferKB: round(total("transferSize") / 1024),
+    decodedKB: round(total("decodedBodySize") / 1024),
+    parseMs: round(parseMs),
+    firstTrackMs: round(at("first-track")),
+    tracksReadyMs: round(at("tracks-ready")),
+    playbackReadyMs: round(at("playback-ready")),
+    longTaskMs: round(longTasks.reduce((sum, task) => sum + task.duration, 0)),
+  };
+  console.table(result);
+  window.__perf = result;
+}
+
 const CATALOG_URL = new URL("./generated/catalog.json", document.baseURI);
+// Add ?usegpx to the URL to load the canonical GPX files instead of the compact JSON copies.
+const USE_GPX = new URLSearchParams(window.location.search).has("usegpx");
+// Compact track coordinates are integers in 1e-7 degrees; keep in sync with COORDINATE_SCALE in scripts/update_tracks.py.
+const COORDINATE_SCALE = 10_000_000;
 let trackManifestUrl = null;
 let viewSelection = null;
 let urlSpecifiesView = false;
@@ -256,6 +304,63 @@ function parseGpx(xmlText) {
   return { points, hasTimestamps: timestampCount === points.length };
 }
 
+function decodeDeltas(values, label) {
+  if (!Array.isArray(values)) throw new Error(`Track data is missing ${label}.`);
+  const decoded = new Array(values.length);
+  let total = 0;
+  for (let index = 0; index < values.length; index += 1) {
+    if (!Number.isInteger(values[index])) throw new Error(`Track data contains an invalid ${label} value.`);
+    total += values[index];
+    decoded[index] = total;
+  }
+  return decoded;
+}
+
+// Decodes the per-track files written by scripts/update_tracks.py (build_compact_track).
+function decodeCompactTrack(data) {
+  if (!data || typeof data !== "object") throw new Error("Track data is invalid.");
+  if (typeof data.error === "string") throw new Error(data.error);
+
+  const latitudes = decodeDeltas(data.lat, "latitude");
+  const longitudes = decodeDeltas(data.lon, "longitude");
+  const times = data.timeMs === null ? null : decodeDeltas(data.timeMs, "timestamp");
+  if (longitudes.length !== latitudes.length || (times && times.length !== latitudes.length)) {
+    throw new Error("Track data has mismatched point arrays.");
+  }
+  if (latitudes.length < 2) {
+    throw new Error("The GPX file must contain at least two track points.");
+  }
+
+  const points = latitudes.map((latitude, index) => {
+    const lat = latitude / COORDINATE_SCALE;
+    const lon = longitudes[index] / COORDINATE_SCALE;
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      throw new Error("The GPX file contains an invalid latitude or longitude.");
+    }
+    return { lat, lon, timestamp: times ? times[index] / 1000 : null };
+  });
+
+  if (times) {
+    for (let index = 1; index < times.length; index += 1) {
+      if (times[index] < times[index - 1]) {
+        throw new Error("Track timestamps must be in chronological order.");
+      }
+    }
+    if (times[times.length - 1] <= times[0]) {
+      throw new Error("Track timestamps must span a positive duration.");
+    }
+  }
+
+  return { points, hasTimestamps: times !== null };
+}
+
+function compactTrackUrl(file) {
+  const gpxUrl = new URL(file, trackManifestUrl);
+  const match = gpxUrl.pathname.match(/\/by-date\/(\d{4}-\d{2}-\d{2})\/([^/]+)\.gpx$/i);
+  if (!match) throw new Error("Track files must be GPX files in a by-date event folder.");
+  return new URL(`./generated/tracks/${match[1]}/${match[2]}.json`, document.baseURI);
+}
+
 function isAllowedTrackFileReference(file) {
   if (typeof file !== "string" || !file.toLowerCase().endsWith(".gpx")) return false;
   if (file.includes("\\") || file.startsWith("/")) return false;
@@ -350,7 +455,7 @@ function populateViewControls(catalog) {
 function navigateWithViewParams({ date, racer }) {
   const url = new URL(window.location.origin + window.location.pathname);
   const current = new URLSearchParams(window.location.search);
-  for (const key of ["sync", "participants"]) {
+  for (const key of ["sync", "participants", "usegpx"]) {
     if (current.has(key)) url.searchParams.set(key, current.get(key));
   }
   if (racer) {
@@ -1864,9 +1969,21 @@ async function loadTrack(definition) {
     keyboard: false,
   }).addTo(map);
   try {
-    const response = await fetch(new URL(definition.file, trackManifestUrl));
-    if (!response.ok) throw new Error(`Could not load GPX (${response.status} ${response.statusText}).`);
-    const parsed = parseGpx(await response.text());
+    const response = await fetch(USE_GPX ? new URL(definition.file, trackManifestUrl) : compactTrackUrl(definition.file));
+    if (!response.ok) {
+      const source = USE_GPX ? "GPX" : "track data";
+      throw new Error(`Could not load ${source} (${response.status} ${response.statusText}).`);
+    }
+    const body = await response.text();
+    const parseLabel = `parse:${definition.name}`;
+    perfMark(`${parseLabel}:start`);
+    let parsed;
+    try {
+      parsed = USE_GPX ? parseGpx(body) : decodeCompactTrack(JSON.parse(body));
+    } finally {
+      perfMark(`${parseLabel}:end`);
+      perfMeasure(parseLabel, `${parseLabel}:start`, `${parseLabel}:end`);
+    }
     track.name = definition.name;
     track.sourcePoints = parsed.points;
     track.sourceHasTimestamps = parsed.hasTimestamps;
@@ -1882,6 +1999,7 @@ async function loadTrack(definition) {
   if (track.error) setTrackError(track, track.error);
   else if (track.relativePlaybackUnavailable) setTrackTimes(track);
   setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
+  perfMark("first-track");
 }
 
 function sortParticipantList() {
@@ -2030,7 +2148,9 @@ async function initialize() {
     defaultSyncLine = copySyncLine(manifest.syncLine);
     const definitions = manifest.tracks;
     ui.trackCount.textContent = String(definitions.length);
+    perfMark("tracks-start");
     await Promise.all(definitions.map((definition) => loadTrack(definition)));
+    perfMark("tracks-ready");
     const coursePoints = tracks
       .filter((track) => !track.error && track.points.length > 0)
       .flatMap((track) => track.points);
@@ -2064,6 +2184,8 @@ async function initialize() {
     shareStateReady = true;
     refreshTimeline(true);
     updateShareUrl();
+    perfMark("playback-ready");
+    reportPerf();
     const warnings = [viewState.warning, shareState.warning].filter(Boolean).join(" ");
     if (warnings) {
       ui.status.textContent = [ui.status.textContent, warnings].filter(Boolean).join(" ");
