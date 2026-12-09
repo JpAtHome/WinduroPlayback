@@ -4,6 +4,8 @@
 
 Explore participant GPX tracks around the island course with synchronized playback, an interactive map, and absolute or relative time.
 
+Use **Records** to compare finished completion times across race dates. The **Overall** tab lists every result; discipline tabs rank each participant's fastest finish in that discipline across all dates. Records use the same route-audit start and finish results as playback, including manual and self-reported finish times.
+
 ## Run locally
 
 From the project directory, start Python's static server:
@@ -43,7 +45,7 @@ Use at most one finish field: `finishAtLastRecordedPoint`, `stopTime`, or `compl
 
 Event data lives in `by-date/YYYY-MM-DD/` (`tracks.json` plus one GPX per racer). Generated playback artifacts live under the gitignored `generated/` directory: `catalog.json` and `by-racer/<racer_id>/` manifests that reference GPX files in `by-date/` (no duplicate GPX copies).
 
-Use the **Event** dropdown to load one race day (`?date=YYYY-MM-DD` in the URL). Use **Racer** to compare the same person across events (`?racer=Racer_Id`). Only one of those parameters is used at a time; with no parameter, the most recent event loads. Run `python scripts/update_tracks.py` after checkout and after adding dated folders to generate `generated/catalog.json` and `generated/by-racer/` manifests. Generated racer manifests assign unique primary colors from `colors.js`.
+Use the **Event** dropdown to load one race day (`?date=YYYY-MM-DD` in the URL). Use **Racer** to compare the same person across events (`?racer=Racer_Id`). Only one of those parameters is used at a time; with no parameter, the most recent event loads. Run `python scripts/update_tracks.py` after checkout and after adding dated folders to generate `generated/catalog.json` (including finished historical records) and `generated/by-racer/` manifests. Generated racer manifests assign unique primary colors from `colors.js`.
 
 Each manifest contains participant details, gear, timing estimates, track colors, and the default sync line. Set `color` and optional `secondaryColor` to six-digit hex values in event manifests; secondary colors appear in participant swatches and marker outlines, while routes stay in the primary color.
 
