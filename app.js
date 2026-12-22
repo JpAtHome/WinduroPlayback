@@ -1,5 +1,6 @@
 const CATALOG_URL = new URL("./generated/catalog.json", document.baseURI);
 let trackManifestUrl = null;
+let trackBundleUrl = null;
 let viewSelection = null;
 let urlSpecifiesView = false;
 const TRACK_COLORS = [
@@ -32,10 +33,15 @@ const TILE_URL =
 const TILE_ATTRIBUTION =
   "Tiles &copy; Esri — Source: Esri, Vantor, Earthstar Geographics, and the GIS User Community";
 const EARTH_RADIUS_METERS = 6_371_000;
+const DEG_TO_RAD = Math.PI / 180;
+const MAX_MERCATOR_LAT = 85.0511287798;
 const GPS_SPIKE_MAX_SPEED_METERS_PER_SECOND = 30;
 const GPS_SPIKE_RETURN_DISTANCE_METERS = 100;
 const GPS_SPIKE_MIN_EXCURSION_METERS = 500;
 const GPS_SPIKE_LOOKAHEAD_POINTS = 60;
+const MAX_FRAME_DELTA_SECONDS = 0.25;
+const SIMPLIFY_SQ_TOLERANCE = 0.25; // 0.5 CSS px tolerance (sharper than Leaflet's 1.0 px default)
+const textDecoder = new TextDecoder("utf-8");
 const clockFormatter = new Intl.DateTimeFormat(undefined, {
   hour: "2-digit",
   minute: "2-digit",
@@ -95,7 +101,8 @@ let frameId = 0;
 let lastFrameAt = null;
 let lastClockSecond = null;
 let lastClockMode = null;
-let lastLeaderboardSignature = null;
+let lastLeaderboardState = null;
+let leaderboardDirty = false;
 let triangulationContext = null;
 let syncLine = null;
 let defaultSyncLine = null;
@@ -107,6 +114,373 @@ let pendingSyncLinePoints = [];
 let syncLineStartMarker = null;
 let syncLinePreviewMarker = null;
 let pendingSyncLinePreviewPoint = null;
+
+function lonToMercatorX(lon) {
+  return (lon + 180) / 360;
+}
+
+function latToMercatorY(lat) {
+  const clamped = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
+  const sin = Math.sin(clamped * DEG_TO_RAD);
+  return 0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI);
+}
+
+function buildTrackGeometry(track) {
+  const count = track.pointCount;
+  if (count === 0) {
+    track.mx = null;
+    track.my = null;
+    track.bounds = null;
+    track.simplifiedCache = null;
+    track.simpleCursor = 0;
+    return;
+  }
+  const lat = track.lat;
+  const lon = track.lon;
+  let mx = track.mx;
+  let my = track.my;
+  if (!mx || mx.length !== count) {
+    mx = new Float64Array(count);
+    my = new Float64Array(count);
+    track.mx = mx;
+    track.my = my;
+  }
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minMx = Infinity;
+  let maxMx = -Infinity;
+  let minMy = Infinity;
+  let maxMy = -Infinity;
+
+  for (let i = 0; i < count; i += 1) {
+    const la = lat[i];
+    const lo = lon[i];
+    const x = lonToMercatorX(lo);
+    const y = latToMercatorY(la);
+    mx[i] = x;
+    my[i] = y;
+    if (la < minLat) minLat = la;
+    if (la > maxLat) maxLat = la;
+    if (lo < minLon) minLon = lo;
+    if (lo > maxLon) maxLon = lo;
+    if (x < minMx) minMx = x;
+    if (x > maxMx) maxMx = x;
+    if (y < minMy) minMy = y;
+    if (y > maxMy) maxMy = y;
+  }
+
+  track.bounds = [minLat, maxLat, minLon, maxLon];
+  track.minMx = minMx;
+  track.maxMx = maxMx;
+  track.minMy = minMy;
+  track.maxMy = maxMy;
+  track.simplifiedCache = null;
+  track.simpleCursor = 0;
+}
+
+function pointToSegmentDistSq(px, py, ax, ay, bx, by) {
+  let dx = bx - ax;
+  let dy = by - ay;
+  if (dx !== 0 || dy !== 0) {
+    const t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy);
+    if (t > 1) {
+      ax = bx;
+      ay = by;
+    } else if (t > 0) {
+      ax += dx * t;
+      ay += dy * t;
+    }
+  }
+  dx = px - ax;
+  dy = py - ay;
+  return dx * dx + dy * dy;
+}
+
+function getSimplifiedTrack(track, zoom, worldSize) {
+  const existing = track.simplifiedCache;
+  if (existing && existing.zoom === zoom) return existing;
+  const count = track.pointCount;
+  if (count === 0) return null;
+
+  const mx = track.mx;
+  const my = track.my;
+
+  // Pass 1: fast radial-distance filter in global pixel space at current zoom.
+  const radIdx = new Int32Array(count);
+  const radPx = new Float64Array(count);
+  const radPy = new Float64Array(count);
+  let radLen = 0;
+  let prevX = mx[0] * worldSize;
+  let prevY = my[0] * worldSize;
+  radIdx[radLen] = 0;
+  radPx[radLen] = prevX;
+  radPy[radLen] = prevY;
+  radLen += 1;
+
+  for (let i = 1; i < count - 1; i += 1) {
+    const x = mx[i] * worldSize;
+    const y = my[i] * worldSize;
+    const dx = x - prevX;
+    const dy = y - prevY;
+    if (dx * dx + dy * dy >= SIMPLIFY_SQ_TOLERANCE) {
+      radIdx[radLen] = i;
+      radPx[radLen] = x;
+      radPy[radLen] = y;
+      radLen += 1;
+      prevX = x;
+      prevY = y;
+    }
+  }
+
+  if (count > 1) {
+    const last = count - 1;
+    radIdx[radLen] = last;
+    radPx[radLen] = mx[last] * worldSize;
+    radPy[radLen] = my[last] * worldSize;
+    radLen += 1;
+  }
+
+  // Pass 2: iterative Douglas-Peucker on radial-filtered vertices.
+  const keep = new Uint8Array(radLen);
+  keep[0] = 1;
+  keep[radLen - 1] = 1;
+  if (radLen > 2) {
+    const stack = [0, radLen - 1];
+    while (stack.length > 0) {
+      const last = stack.pop();
+      const first = stack.pop();
+      let maxSqDist = SIMPLIFY_SQ_TOLERANCE;
+      let maxIndex = -1;
+      const ax = radPx[first];
+      const ay = radPy[first];
+      const bx = radPx[last];
+      const by = radPy[last];
+      for (let i = first + 1; i < last; i += 1) {
+        const sqDist = pointToSegmentDistSq(radPx[i], radPy[i], ax, ay, bx, by);
+        if (sqDist > maxSqDist) {
+          maxIndex = i;
+          maxSqDist = sqDist;
+        }
+      }
+      if (maxIndex !== -1) {
+        keep[maxIndex] = 1;
+        if (maxIndex - first > 1) stack.push(first, maxIndex);
+        if (last - maxIndex > 1) stack.push(maxIndex, last);
+      }
+    }
+  }
+
+  let outLen = 0;
+  for (let i = 0; i < radLen; i += 1) {
+    if (keep[i]) outLen += 1;
+  }
+  const px = new Float64Array(outLen);
+  const py = new Float64Array(outLen);
+  const idx = new Int32Array(outLen);
+  let write = 0;
+  for (let i = 0; i < radLen; i += 1) {
+    if (keep[i]) {
+      px[write] = radPx[i];
+      py[write] = radPy[i];
+      idx[write] = radIdx[i];
+      write += 1;
+    }
+  }
+
+  const cache = { zoom, px, py, idx };
+  track.simplifiedCache = cache;
+  track.simpleCursor = 0;
+  return cache;
+}
+
+function findSimplifiedPrefixIndex(track, idxArray, targetPointIndex) {
+  const len = idxArray.length;
+  if (len === 0) return -1;
+  let c = track.simpleCursor;
+  if (c >= len) c = len - 1;
+  if (c < 0) c = 0;
+
+  // Fast sequential forward scan (common during playback).
+  if (idxArray[c] <= targetPointIndex) {
+    while (c + 1 < len && idxArray[c + 1] <= targetPointIndex) {
+      c += 1;
+      if (c - track.simpleCursor > 8) break;
+    }
+    if (c + 1 >= len || idxArray[c + 1] > targetPointIndex) {
+      track.simpleCursor = c;
+      return c;
+    }
+  }
+
+  // Binary search fallback (common during scrubbing/reset).
+  let low = 0;
+  let high = len - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (idxArray[mid] <= targetPointIndex) low = mid;
+    else high = mid - 1;
+  }
+  track.simpleCursor = low;
+  return low;
+}
+
+const TrackCanvasLayer = L.Renderer.extend({
+  initialize(drawFn, options) {
+    L.Renderer.prototype.initialize.call(this, options);
+    this._drawFn = drawFn;
+    this._originX = 0;
+    this._originY = 0;
+    this._worldSize = 256;
+    this._cssWidth = 0;
+    this._cssHeight = 0;
+    this._dpr = 1;
+  },
+
+  _initContainer() {
+    const canvas = document.createElement("canvas");
+    canvas.style.pointerEvents = "none";
+    this._container = canvas;
+    this._ctx = canvas.getContext("2d");
+  },
+
+  _destroyContainer() {
+    L.DomUtil.remove(this._container);
+    delete this._ctx;
+    delete this._container;
+  },
+
+  _update() {
+    if (this._map._animatingZoom && this._bounds) return;
+    L.Renderer.prototype._update.call(this);
+    const b = this._bounds;
+    const size = b.getSize();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    L.DomUtil.setPosition(this._container, b.min);
+    const pixelWidth = Math.max(1, Math.round(size.x * dpr));
+    const pixelHeight = Math.max(1, Math.round(size.y * dpr));
+    if (this._container.width !== pixelWidth || this._container.height !== pixelHeight) {
+      this._container.width = pixelWidth;
+      this._container.height = pixelHeight;
+      this._container.style.width = `${size.x}px`;
+      this._container.style.height = `${size.y}px`;
+    }
+    this._cssWidth = size.x;
+    this._cssHeight = size.y;
+    this._dpr = dpr;
+    const pixelOrigin = this._map.getPixelOrigin();
+    this._originX = pixelOrigin.x + b.min.x;
+    this._originY = pixelOrigin.y + b.min.y;
+    this._worldSize = 256 * Math.pow(2, this._zoom);
+    this.redraw();
+  },
+
+  _onZoomEnd() {
+    this._update();
+  },
+
+  redraw() {
+    if (!this._ctx || !this._map) return;
+    const ctx = this._ctx;
+    ctx.setTransform(this._dpr, 0, 0, this._dpr, 0, 0);
+    ctx.clearRect(0, 0, this._cssWidth, this._cssHeight);
+    this._drawFn(
+      ctx,
+      this._originX,
+      this._originY,
+      this._worldSize,
+      this._zoom,
+      this._cssWidth,
+      this._cssHeight,
+    );
+  },
+});
+
+function drawFullTracks(ctx, originX, originY, worldSize, zoom, width, height) {
+  ctx.globalAlpha = 0.28;
+  ctx.lineWidth = 1.0;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  const minX = originX - 4;
+  const maxX = originX + width + 4;
+  const minY = originY - 4;
+  const maxY = originY + height + 4;
+
+  for (let t = 0; t < tracks.length; t += 1) {
+    const track = tracks[t];
+    if (!shouldShowFullTrack(track) || track.pointCount === 0) continue;
+    if (
+      track.maxMx * worldSize < minX ||
+      track.minMx * worldSize > maxX ||
+      track.maxMy * worldSize < minY ||
+      track.minMy * worldSize > maxY
+    ) {
+      continue;
+    }
+    const cache = getSimplifiedTrack(track, zoom, worldSize);
+    if (!cache || cache.px.length < 2) continue;
+
+    const px = cache.px;
+    const py = cache.py;
+    ctx.strokeStyle = track.color;
+    ctx.beginPath();
+    ctx.moveTo(px[0] - originX, py[0] - originY);
+    for (let i = 1; i < px.length; i += 1) {
+      ctx.lineTo(px[i] - originX, py[i] - originY);
+    }
+    ctx.stroke();
+  }
+}
+
+function drawProgressTracks(ctx, originX, originY, worldSize, zoom, width, height) {
+  ctx.globalAlpha = 0.95;
+  ctx.lineWidth = 1.5;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  const minX = originX - 4;
+  const maxX = originX + width + 4;
+  const minY = originY - 4;
+  const maxY = originY + height + 4;
+
+  for (let t = 0; t < tracks.length; t += 1) {
+    const track = tracks[t];
+    const render = track.renderState;
+    if (!track.visible || !render || !render.started || track.pointCount === 0) continue;
+    if (
+      track.maxMx * worldSize < minX ||
+      track.minMx * worldSize > maxX ||
+      track.maxMy * worldSize < minY ||
+      track.minMy * worldSize > maxY
+    ) {
+      continue;
+    }
+    const cache = getSimplifiedTrack(track, zoom, worldSize);
+    if (!cache || cache.px.length === 0) continue;
+
+    const k = findSimplifiedPrefixIndex(track, cache.idx, render.index);
+    const px = cache.px;
+    const py = cache.py;
+    const tipX = render.tipMx * worldSize - originX;
+    const tipY = render.tipMy * worldSize - originY;
+
+    ctx.strokeStyle = track.color;
+    ctx.beginPath();
+    ctx.moveTo(px[0] - originX, py[0] - originY);
+    for (let i = 1; i <= k; i += 1) {
+      ctx.lineTo(px[i] - originX, py[i] - originY);
+    }
+    if (k < 0 || Math.abs(px[k] - originX - tipX) > 0.05 || Math.abs(py[k] - originY - tipY) > 0.05) {
+      ctx.lineTo(tipX, tipY);
+    }
+    ctx.stroke();
+  }
+}
+
+const fullTrackLayer = new TrackCanvasLayer(drawFullTracks, { padding: 0.1 }).addTo(map);
+const progressTrackLayer = new TrackCanvasLayer(drawProgressTracks, { padding: 0.1 }).addTo(map);
 
 function formatDuration(seconds) {
   const total = Math.max(0, Math.floor(seconds));
@@ -149,39 +523,47 @@ function participantMarkerIcon(track) {
   });
 }
 
-function distanceMeters(first, second) {
-  const radians = (degrees) => (degrees * Math.PI) / 180;
-  const latitudeDelta = radians(second.lat - first.lat);
-  const longitudeDelta = radians(second.lon - first.lon);
-  const latitude1 = radians(first.lat);
-  const latitude2 = radians(second.lat);
-  const a =
-    Math.sin(latitudeDelta / 2) ** 2 +
-    Math.cos(latitude1) * Math.cos(latitude2) * Math.sin(longitudeDelta / 2) ** 2;
+function distanceMetersCoords(lat1, lon1, lat2, lon2) {
+  const latitudeDelta = (lat2 - lat1) * DEG_TO_RAD;
+  const longitudeDelta = (lon2 - lon1) * DEG_TO_RAD;
+  const rLat1 = lat1 * DEG_TO_RAD;
+  const rLat2 = lat2 * DEG_TO_RAD;
+  const sinLat = Math.sin(latitudeDelta / 2);
+  const sinLon = Math.sin(longitudeDelta / 2);
+  const a = sinLat * sinLat + Math.cos(rLat1) * Math.cos(rLat2) * sinLon * sinLon;
   return 2 * EARTH_RADIUS_METERS * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function detectGpsDropouts(points, nominalSampleSeconds) {
+function distanceMeters(first, second) {
+  return distanceMetersCoords(first.lat, first.lon, second.lat, second.lon);
+}
+
+function detectGpsDropouts(rawLat, rawLon, rawTime, nominalSampleSeconds) {
+  const count = rawLat.length;
   const holds = [];
-  for (let index = 1; index < points.length - 1; index += 1) {
-    const previous = points[index - 1];
-    const point = points[index];
-    const intervalSeconds =
-      previous.timestamp !== null && point.timestamp !== null
-        ? point.timestamp - previous.timestamp
-        : nominalSampleSeconds;
+  let lat = rawLat;
+  let lon = rawLon;
+  let cloned = false;
+
+  for (let index = 1; index < count - 1; index += 1) {
+    const intervalSeconds = rawTime !== null ? rawTime[index] - rawTime[index - 1] : nominalSampleSeconds;
     if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) continue;
-    if (distanceMeters(previous, point) / intervalSeconds <= GPS_SPIKE_MAX_SPEED_METERS_PER_SECOND) {
+    if (
+      distanceMetersCoords(lat[index - 1], lon[index - 1], lat[index], lon[index]) / intervalSeconds <=
+      GPS_SPIKE_MAX_SPEED_METERS_PER_SECOND
+    ) {
       continue;
     }
 
     const startIndex = index - 1;
+    const anchorLat = lat[startIndex];
+    const anchorLon = lon[startIndex];
     let maximumDeviation = 0;
     let endIndex = -1;
-    const lookaheadEnd = Math.min(points.length - 1, index + GPS_SPIKE_LOOKAHEAD_POINTS);
+    const lookaheadEnd = Math.min(count - 1, index + GPS_SPIKE_LOOKAHEAD_POINTS);
     for (let candidate = index; candidate <= lookaheadEnd; candidate += 1) {
-      const deviation = distanceMeters(points[startIndex], points[candidate]);
-      maximumDeviation = Math.max(maximumDeviation, deviation);
+      const deviation = distanceMetersCoords(anchorLat, anchorLon, lat[candidate], lon[candidate]);
+      if (deviation > maximumDeviation) maximumDeviation = deviation;
       if (
         candidate > index &&
         maximumDeviation >= GPS_SPIKE_MIN_EXCURSION_METERS &&
@@ -193,21 +575,121 @@ function detectGpsDropouts(points, nominalSampleSeconds) {
     }
     if (endIndex < 0) continue;
 
-    const anchor = points[startIndex];
+    if (!cloned) {
+      lat = new Float64Array(rawLat);
+      lon = new Float64Array(rawLon);
+      cloned = true;
+    }
     for (let corrected = startIndex + 1; corrected < endIndex; corrected += 1) {
-      points[corrected].lat = anchor.lat;
-      points[corrected].lon = anchor.lon;
+      lat[corrected] = anchorLat;
+      lon[corrected] = anchorLon;
     }
     const durationSeconds =
-      previous.timestamp !== null && points[endIndex].timestamp !== null
-        ? points[endIndex].timestamp - anchor.timestamp
-        : (endIndex - startIndex) * nominalSampleSeconds;
+      rawTime !== null ? rawTime[endIndex] - rawTime[startIndex] : (endIndex - startIndex) * nominalSampleSeconds;
     if (Number.isFinite(durationSeconds) && durationSeconds > 0) {
       holds.push({ startIndex, endIndex, durationSeconds });
     }
     index = endIndex;
   }
-  return holds;
+
+  return { lat, lon, holds };
+}
+
+function readSignedVarint(bytes, cursor) {
+  const first = bytes[cursor.offset++];
+  if (first < 0x80) {
+    return (first & 1) === 0 ? first >> 1 : -((first + 1) >> 1);
+  }
+  let unsigned = first & 0x7f;
+  let multiplier = 128;
+  while (true) {
+    const byte = bytes[cursor.offset++];
+    if (byte < 0x80) {
+      unsigned += byte * multiplier;
+      return unsigned % 2 === 0 ? unsigned / 2 : -((unsigned + 1) / 2);
+    }
+    unsigned += (byte & 0x7f) * multiplier;
+    multiplier *= 128;
+  }
+}
+
+async function decodeTrackBundle(arrayBuffer) {
+  if (typeof DecompressionStream !== "function") return null;
+  const decompressedStream = new Blob([arrayBuffer]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const rawBuffer = await new Response(decompressedStream).arrayBuffer();
+  const bytes = new Uint8Array(rawBuffer);
+  const view = new DataView(rawBuffer);
+
+  if (
+    bytes.length < 7 ||
+    bytes[0] !== 0x57 || // W
+    bytes[1] !== 0x54 || // T
+    bytes[2] !== 0x52 || // R
+    bytes[3] !== 0x42 || // B
+    bytes[4] !== 1
+  ) {
+    return null;
+  }
+
+  const trackCount = view.getUint16(5, true);
+  const cursor = { offset: 7 };
+  const bundle = new Map();
+
+  for (let t = 0; t < trackCount; t += 1) {
+    const keyLen = view.getUint16(cursor.offset, true);
+    cursor.offset += 2;
+    const fileKey = textDecoder.decode(bytes.subarray(cursor.offset, cursor.offset + keyLen));
+    cursor.offset += keyLen;
+
+    const flags = bytes[cursor.offset++];
+    const hasTimestamps = (flags & 1) !== 0;
+    const pointCount = view.getUint32(cursor.offset, true);
+    cursor.offset += 4;
+
+    const lat = new Float64Array(pointCount);
+    const lon = new Float64Array(pointCount);
+    let time = null;
+
+    if (pointCount > 0) {
+      let curLat = view.getInt32(cursor.offset, true);
+      let curLon = view.getInt32(cursor.offset + 4, true);
+      cursor.offset += 8;
+      lat[0] = curLat * 1e-7;
+      lon[0] = curLon * 1e-7;
+      for (let i = 1; i < pointCount; i += 1) {
+        curLat += readSignedVarint(bytes, cursor);
+        curLon += readSignedVarint(bytes, cursor);
+        lat[i] = curLat * 1e-7;
+        lon[i] = curLon * 1e-7;
+      }
+
+      if (hasTimestamps) {
+        time = new Float64Array(pointCount);
+        let curTsMs = view.getFloat64(cursor.offset, true);
+        cursor.offset += 8;
+        time[0] = curTsMs * 1e-3;
+        for (let i = 1; i < pointCount; i += 1) {
+          curTsMs += readSignedVarint(bytes, cursor);
+          time[i] = curTsMs * 1e-3;
+        }
+      }
+    }
+
+    bundle.set(fileKey, { lat, lon, time, hasTimestamps, pointCount });
+  }
+
+  return bundle;
+}
+
+async function fetchTrackBundle() {
+  if (!trackBundleUrl || typeof DecompressionStream !== "function") return null;
+  try {
+    const response = await fetch(trackBundleUrl);
+    if (!response.ok) return null;
+    return await decodeTrackBundle(await response.arrayBuffer());
+  } catch {
+    return null;
+  }
 }
 
 function parseGpx(xmlText) {
@@ -216,44 +698,63 @@ function parseGpx(xmlText) {
     throw new Error("The file is not valid XML.");
   }
 
-  const pointElements = [...documentXml.getElementsByTagNameNS("*", "trkpt")];
-  if (pointElements.length < 2) {
+  const pointElements = documentXml.getElementsByTagNameNS("*", "trkpt");
+  const count = pointElements.length;
+  if (count < 2) {
     throw new Error("The GPX file must contain at least two track points.");
   }
 
-  const points = pointElements.map((element) => {
-    const lat = Number(element.getAttribute("lat"));
-    const lon = Number(element.getAttribute("lon"));
-    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+  const lat = new Float64Array(count);
+  const lon = new Float64Array(count);
+  const time = new Float64Array(count);
+  let timestampCount = 0;
+
+  for (let i = 0; i < count; i += 1) {
+    const element = pointElements[i];
+    const la = Number(element.getAttribute("lat"));
+    const lo = Number(element.getAttribute("lon"));
+    if (!Number.isFinite(la) || la < -90 || la > 90 || !Number.isFinite(lo) || lo < -180 || lo > 180) {
       throw new Error("The GPX file contains an invalid latitude or longitude.");
     }
+    lat[i] = la;
+    lon[i] = lo;
 
-    const timeElement = [...element.children].find((child) => child.localName === "time");
-    const timestamp = timeElement ? Date.parse(timeElement.textContent) / 1000 : null;
-    if (timeElement && !Number.isFinite(timestamp)) {
-      throw new Error("The GPX file contains an invalid timestamp.");
+    let timeElement = null;
+    for (let child = element.firstElementChild; child; child = child.nextElementSibling) {
+      if (child.localName === "time") {
+        timeElement = child;
+        break;
+      }
     }
+    if (timeElement) {
+      const ts = Date.parse(timeElement.textContent) / 1000;
+      if (!Number.isFinite(ts)) {
+        throw new Error("The GPX file contains an invalid timestamp.");
+      }
+      time[i] = ts;
+      timestampCount += 1;
+    } else {
+      time[i] = NaN;
+    }
+  }
 
-    return { lat, lon, timestamp };
-  });
-
-  const timestampCount = points.filter((point) => point.timestamp !== null).length;
-  if (timestampCount > 0 && timestampCount !== points.length) {
+  if (timestampCount > 0 && timestampCount !== count) {
     throw new Error("Only some track points have timestamps. Export a complete timed GPX or use a file with no timestamps.");
   }
 
-  if (timestampCount === points.length) {
-    for (let index = 1; index < points.length; index += 1) {
-      if (points[index].timestamp < points[index - 1].timestamp) {
+  const hasTimestamps = timestampCount === count;
+  if (hasTimestamps) {
+    for (let index = 1; index < count; index += 1) {
+      if (time[index] < time[index - 1]) {
         throw new Error("Track timestamps must be in chronological order.");
       }
     }
-    if (points[points.length - 1].timestamp <= points[0].timestamp) {
+    if (time[count - 1] <= time[0]) {
       throw new Error("Track timestamps must span a positive duration.");
     }
   }
 
-  return { points, hasTimestamps: timestampCount === points.length };
+  return { lat, lon, time: hasTimestamps ? time : null, hasTimestamps, pointCount: count };
 }
 
 function isAllowedTrackFileReference(file) {
@@ -303,12 +804,18 @@ function resolveViewSelection(catalog) {
     if (dateParam) warnings.push("Ignored invalid date in the URL.");
   }
 
-  urlSpecifiesView = (kind === "racer" && params.has("racer") && validRacer) || (kind === "date" && params.has("date") && validDate);
+  urlSpecifiesView =
+    (kind === "racer" && params.has("racer") && validRacer) ||
+    (kind === "date" && params.has("date") && validDate);
   viewSelection = { kind, id };
   trackManifestUrl =
     kind === "racer"
       ? new URL(`./generated/by-racer/${id}/tracks.json`, document.baseURI)
       : new URL(`./by-date/${id}/tracks.json`, document.baseURI);
+  trackBundleUrl =
+    kind === "racer"
+      ? new URL(`./generated/by-racer/${id}/tracks.wtrb`, document.baseURI)
+      : new URL(`./generated/by-date/${id}/tracks.wtrb`, document.baseURI);
 
   return { warning: warnings.join(" ") };
 }
@@ -318,6 +825,10 @@ function populateViewControls(catalog) {
   const blankEventOption = document.createElement("option");
   blankEventOption.value = "";
   blankEventOption.textContent = "--";
+  if (viewSelection.kind === "date") {
+    blankEventOption.disabled = true;
+    blankEventOption.hidden = true;
+  }
   ui.eventDate.append(blankEventOption);
   for (const entry of catalog.dates) {
     const option = document.createElement("option");
@@ -350,9 +861,7 @@ function populateViewControls(catalog) {
 function navigateWithViewParams({ date, racer }) {
   const url = new URL(window.location.origin + window.location.pathname);
   const current = new URLSearchParams(window.location.search);
-  for (const key of ["sync", "participants"]) {
-    if (current.has(key)) url.searchParams.set(key, current.get(key));
-  }
+  if (current.has("sync")) url.searchParams.set("sync", current.get("sync"));
   if (racer) {
     url.searchParams.set("racer", racer);
   } else {
@@ -365,7 +874,11 @@ function navigateWithViewParams({ date, racer }) {
 function bindViewControls() {
   ui.eventDate.addEventListener("change", () => {
     const selectedDate = ui.eventDate.value;
-    if (!selectedDate || (viewSelection.kind === "date" && selectedDate === viewSelection.id)) return;
+    if (!selectedDate) {
+      if (viewSelection.kind === "date") ui.eventDate.value = viewSelection.id;
+      return;
+    }
+    if (viewSelection.kind === "date" && selectedDate === viewSelection.id) return;
     navigateWithViewParams({ date: selectedDate });
   });
   ui.racer.addEventListener("change", () => {
@@ -600,32 +1113,49 @@ async function loadTrackManifest(catalog) {
   return { tracks: definitions, syncLine: parsedSyncLine };
 }
 
-function createTwoCenterContext(points, line) {
+function createTwoCenterContext(trackList, line) {
   let latitudeTotal = 0;
   let longitudeTotal = 0;
-  for (const point of points) {
-    latitudeTotal += point.lat;
-    longitudeTotal += point.lon;
+  let totalCount = 0;
+  for (const track of trackList) {
+    if (track.error || track.pointCount === 0) continue;
+    const lat = track.lat;
+    const lon = track.lon;
+    const count = track.pointCount;
+    for (let i = 0; i < count; i += 1) {
+      latitudeTotal += lat[i];
+      longitudeTotal += lon[i];
+    }
+    totalCount += count;
   }
+  if (totalCount === 0) return null;
+
   const origin = {
-    lat: latitudeTotal / points.length,
-    lon: longitudeTotal / points.length,
+    lat: latitudeTotal / totalCount,
+    lon: longitudeTotal / totalCount,
   };
-  const metersPerLongitude = 111_320 * Math.cos((origin.lat * Math.PI) / 180);
+  const metersPerLongitude = 111_320 * Math.cos(origin.lat * DEG_TO_RAD);
   let centerX = 0;
   let centerY = 0;
   let minY = Number.POSITIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
-  for (const point of points) {
-    const x = (point.lon - origin.lon) * metersPerLongitude;
-    const y = (point.lat - origin.lat) * 111_132;
-    centerX += x;
-    centerY += y;
-    minY = Math.min(minY, y);
-    maxY = Math.max(maxY, y);
+
+  for (const track of trackList) {
+    if (track.error || track.pointCount === 0) continue;
+    const lat = track.lat;
+    const lon = track.lon;
+    const count = track.pointCount;
+    for (let i = 0; i < count; i += 1) {
+      const x = (lon[i] - origin.lon) * metersPerLongitude;
+      const y = (lat[i] - origin.lat) * 111_132;
+      centerX += x;
+      centerY += y;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
   }
-  centerX /= points.length;
-  centerY /= points.length;
+  centerX /= totalCount;
+  centerY /= totalCount;
   const quarterSpan = (maxY - minY) / 4;
   const centers = [
     { x: centerX, y: centerY - quarterSpan },
@@ -645,14 +1175,14 @@ function createTwoCenterContext(points, line) {
   };
 }
 
-function getTwoCenterProgress(position, context) {
-  const x = (position.lon - context.origin.lon) * context.metersPerLongitude;
-  const y = (position.lat - context.origin.lat) * 111_132;
-  const angularProgress = (center) => {
-    const angle = Math.atan2(y - center.y, x - center.x) - center.startAngle;
-    return ((angle / (2 * Math.PI)) % 1 + 1) % 1;
-  };
-  return (angularProgress(context.centers[0]) + angularProgress(context.centers[1])) / 2;
+function getTwoCenterProgress(lat, lon, context) {
+  const x = (lon - context.origin.lon) * context.metersPerLongitude;
+  const y = (lat - context.origin.lat) * 111_132;
+  const c0 = context.centers[0];
+  const c1 = context.centers[1];
+  const a0 = (((Math.atan2(y - c0.y, x - c0.x) - c0.startAngle) / (2 * Math.PI)) % 1 + 1) % 1;
+  const a1 = (((Math.atan2(y - c1.y, x - c1.x) - c1.startAngle) / (2 * Math.PI)) % 1 + 1) % 1;
+  return (a0 + a1) / 2;
 }
 
 function copySyncLine(line) {
@@ -773,11 +1303,15 @@ function updateShareUrl() {
 }
 
 function estimatePointTimes(track, startEpoch, durationSeconds) {
-  const cumulative = [0];
-  for (let index = 1; index < track.points.length; index += 1) {
-    cumulative.push(cumulative[index - 1] + distanceMeters(track.points[index - 1], track.points[index]));
+  const count = track.pointCount;
+  const lat = track.lat;
+  const lon = track.lon;
+  const cumulative = new Float64Array(count);
+  for (let index = 1; index < count; index += 1) {
+    cumulative[index] =
+      cumulative[index - 1] + distanceMetersCoords(lat[index - 1], lon[index - 1], lat[index], lon[index]);
   }
-  const totalDistance = cumulative[cumulative.length - 1];
+  const totalDistance = cumulative[count - 1];
   const rawHoldDuration = track.gpsHolds.reduce((total, hold) => total + hold.durationSeconds, 0);
   const heldDuration = Math.min(rawHoldDuration, durationSeconds * 0.25);
   const holdScale = rawHoldDuration > 0 ? heldDuration / rawHoldDuration : 1;
@@ -785,11 +1319,19 @@ function estimatePointTimes(track, startEpoch, durationSeconds) {
     ...hold,
     durationSeconds: hold.durationSeconds * holdScale,
   }));
+
+  const elapsed = track.elapsed && track.elapsed.length === count ? track.elapsed : new Float64Array(count);
+  const timestamp = track.timestamp && track.timestamp.length === count ? track.timestamp : new Float64Array(count);
+  track.elapsed = elapsed;
+  track.timestamp = timestamp;
+
   let holdIndex = 0;
   let completedHoldDuration = 0;
   const movingDuration = durationSeconds - heldDuration;
-  track.points.forEach((point, index) => {
-    const fraction = totalDistance > 0 ? cumulative[index] / totalDistance : index / (track.points.length - 1);
+  const invCountMinus1 = count > 1 ? 1 / (count - 1) : 0;
+
+  for (let index = 0; index < count; index += 1) {
+    const fraction = totalDistance > 0 ? cumulative[index] / totalDistance : index * invCountMinus1;
     while (holdIndex < holds.length && index > holds[holdIndex].endIndex) {
       completedHoldDuration += holds[holdIndex].durationSeconds;
       holdIndex += 1;
@@ -800,67 +1342,66 @@ function estimatePointTimes(track, startEpoch, durationSeconds) {
         ? activeHold.durationSeconds *
           ((index - activeHold.startIndex) / (activeHold.endIndex - activeHold.startIndex))
         : 0;
-    point.elapsed = movingDuration * fraction + completedHoldDuration + withinHoldDuration;
-    point.timestamp = startEpoch + point.elapsed;
-  });
+    const e = movingDuration * fraction + completedHoldDuration + withinHoldDuration;
+    elapsed[index] = e;
+    timestamp[index] = startEpoch + e;
+  }
   track.approximate = true;
 }
 
-function projectToSyncLine(point, origin, latitudeScale) {
-  return {
-    x: (point.lon - origin.lon) * latitudeScale,
-    y: (point.lat - origin.lat) * 111_132,
-  };
-}
-
-function crossProduct(first, second) {
-  return first.x * second.y - first.y * second.x;
-}
-
-function findSegmentIntersectionFraction(trackStart, trackEnd, lineStart, lineEnd, origin, latitudeScale) {
-  const p = projectToSyncLine(trackStart, origin, latitudeScale);
-  const p2 = projectToSyncLine(trackEnd, origin, latitudeScale);
-  const q = projectToSyncLine(lineStart, origin, latitudeScale);
-  const q2 = projectToSyncLine(lineEnd, origin, latitudeScale);
-  const r = { x: p2.x - p.x, y: p2.y - p.y };
-  const s = { x: q2.x - q.x, y: q2.y - q.y };
-  const qMinusP = { x: q.x - p.x, y: q.y - p.y };
-  const denominator = crossProduct(r, s);
+function findSegmentIntersectionFractionCoords(
+  lat1,
+  lon1,
+  lat2,
+  lon2,
+  qx,
+  qy,
+  sx,
+  sy,
+  originLat,
+  originLon,
+  latitudeScale,
+) {
+  const px = (lon1 - originLon) * latitudeScale;
+  const py = (lat1 - originLat) * 111_132;
+  const p2x = (lon2 - originLon) * latitudeScale;
+  const p2y = (lat2 - originLat) * 111_132;
+  const rx = p2x - px;
+  const ry = p2y - py;
+  const denominator = rx * sy - ry * sx;
   if (Math.abs(denominator) < 1e-8) return null;
 
-  const trackFraction = crossProduct(qMinusP, s) / denominator;
-  const lineFraction = crossProduct(qMinusP, r) / denominator;
+  const qmx = qx - px;
+  const qmy = qy - py;
+  const trackFraction = (qmx * sy - qmy * sx) / denominator;
+  const lineFraction = (qmx * ry - qmy * rx) / denominator;
   if (trackFraction < -1e-8 || trackFraction > 1 + 1e-8 || lineFraction < -1e-8 || lineFraction > 1 + 1e-8) {
     return null;
   }
   return Math.max(0, Math.min(1, trackFraction));
 }
 
-function findNearestPointToSyncLine(points, line, origin, latitudeScale) {
-  const lineStart = projectToSyncLine(line.start, origin, latitudeScale);
-  const lineEnd = projectToSyncLine(line.end, origin, latitudeScale);
-  const lineVector = { x: lineEnd.x - lineStart.x, y: lineEnd.y - lineStart.y };
-  const lineLengthSquared = lineVector.x ** 2 + lineVector.y ** 2;
+function findNearestPointToSyncLine(lat, lon, count, lineStartX, lineStartY, lineVecX, lineVecY, originLat, originLon, latitudeScale) {
+  const lineLengthSquared = lineVecX * lineVecX + lineVecY * lineVecY;
   let nearestIndex = 0;
-  let nearestDistance = Number.POSITIVE_INFINITY;
+  let nearestDistSq = Number.POSITIVE_INFINITY;
 
-  points.forEach((point, index) => {
-    const projected = projectToSyncLine(point, origin, latitudeScale);
-    const fromStart = { x: projected.x - lineStart.x, y: projected.y - lineStart.y };
-    const fraction = Math.max(
-      0,
-      Math.min(1, (fromStart.x * lineVector.x + fromStart.y * lineVector.y) / lineLengthSquared),
-    );
-    const closest = {
-      x: lineStart.x + fraction * lineVector.x,
-      y: lineStart.y + fraction * lineVector.y,
-    };
-    const distance = Math.hypot(projected.x - closest.x, projected.y - closest.y);
-    if (distance < nearestDistance) {
+  for (let index = 0; index < count; index += 1) {
+    const px = (lon[index] - originLon) * latitudeScale;
+    const py = (lat[index] - originLat) * 111_132;
+    const fx = px - lineStartX;
+    const fy = py - lineStartY;
+    let fraction = (fx * lineVecX + fy * lineVecY) / lineLengthSquared;
+    if (fraction < 0) fraction = 0;
+    else if (fraction > 1) fraction = 1;
+    const dx = px - (lineStartX + fraction * lineVecX);
+    const dy = py - (lineStartY + fraction * lineVecY);
+    const distSq = dx * dx + dy * dy;
+    if (distSq < nearestDistSq) {
       nearestIndex = index;
-      nearestDistance = distance;
+      nearestDistSq = distSq;
     }
-  });
+  }
 
   return nearestIndex;
 }
@@ -882,33 +1423,56 @@ function getTrackSyncElapsed(track, line) {
     return Number.isFinite(startEpochSeconds) ? startEpochSeconds - track.absoluteStart : null;
   }
 
-  const origin = {
-    lat: (line.start.lat + line.end.lat) / 2,
-    lon: (line.start.lon + line.end.lon) / 2,
-  };
-  const latitudeScale = 111_320 * Math.cos((origin.lat * Math.PI) / 180);
-  for (let index = 0; index < track.points.length - 1; index += 1) {
-    const fraction = findSegmentIntersectionFraction(
-      track.points[index],
-      track.points[index + 1],
-      line.start,
-      line.end,
-      origin,
+  const originLat = (line.start.lat + line.end.lat) / 2;
+  const originLon = (line.start.lon + line.end.lon) / 2;
+  const latitudeScale = 111_320 * Math.cos(originLat * DEG_TO_RAD);
+  const qx = (line.start.lon - originLon) * latitudeScale;
+  const qy = (line.start.lat - originLat) * 111_132;
+  const q2x = (line.end.lon - originLon) * latitudeScale;
+  const q2y = (line.end.lat - originLat) * 111_132;
+  const sx = q2x - qx;
+  const sy = q2y - qy;
+
+  const lat = track.lat;
+  const lon = track.lon;
+  const elapsed = track.elapsed;
+  const count = track.pointCount;
+
+  for (let index = 0; index < count - 1; index += 1) {
+    const fraction = findSegmentIntersectionFractionCoords(
+      lat[index],
+      lon[index],
+      lat[index + 1],
+      lon[index + 1],
+      qx,
+      qy,
+      sx,
+      sy,
+      originLat,
+      originLon,
       latitudeScale,
     );
     if (fraction === null) continue;
-
-    const first = track.points[index];
-    const second = track.points[index + 1];
-    return first.elapsed + (second.elapsed - first.elapsed) * fraction;
+    return elapsed[index] + (elapsed[index + 1] - elapsed[index]) * fraction;
   }
 
-  const nearestIndex = findNearestPointToSyncLine(track.points, line, origin, latitudeScale);
-  return track.points[nearestIndex].elapsed;
+  const nearestIndex = findNearestPointToSyncLine(
+    lat,
+    lon,
+    count,
+    qx,
+    qy,
+    sx,
+    sy,
+    originLat,
+    originLon,
+    latitudeScale,
+  );
+  return elapsed[nearestIndex];
 }
 
 function setTrackSyncPoint(track, line) {
-  if (!track.timingReady || track.error || track.points.length === 0) {
+  if (!track.timingReady || track.error || track.pointCount === 0) {
     track.syncElapsed = null;
     track.relativePlaybackUnavailable = true;
     return;
@@ -930,29 +1494,22 @@ function calculateTrackCompletion(track, line) {
   const audit = track.routeAudit;
   if (!audit || audit.checks?.start?.status !== "passed") return;
   const completionDuration = auditedCompletionDuration(audit);
-  if (
-    audit?.status === "finished" &&
-    completionDuration !== null
-  ) {
+  if (audit?.status === "finished" && completionDuration !== null) {
     track.completionCalculated = true;
     track.completionStartTime = audit.startEpochSeconds;
     track.completionTime = audit.finishEpochSeconds;
     track.completionDuration = completionDuration;
     track.dnfDuration = Math.max(0, track.absoluteEnd - track.completionStartTime);
-    if (track.card) setTrackTimes(track);
+    if (track.card) renderTrackCardTimes(track);
     return;
   }
-  if (
-    audit?.status === "DNF" &&
-    Number.isFinite(audit.startEpochSeconds)
-  ) {
+  if (audit?.status === "DNF" && Number.isFinite(audit.startEpochSeconds)) {
     track.completionCalculated = true;
     track.completionStartTime = audit.startEpochSeconds;
     track.completionTime = null;
     track.completionDuration = null;
     track.dnfDuration = Math.max(0, track.absoluteEnd - audit.startEpochSeconds);
-    if (track.card) setTrackTimes(track);
-    return;
+    if (track.card) renderTrackCardTimes(track);
   }
 }
 
@@ -1011,6 +1568,7 @@ function createSyncLineHandle(endpoint) {
     if (distanceMeters(line.start, line.end) < 1) {
       marker.setLatLng([syncLine[endpoint].lat, syncLine[endpoint].lon]);
       updateSyncLineLayer();
+      updateSyncLineHandleAppearance();
       ui.status.textContent = "Sync-line endpoints must stay at least one meter apart.";
       return;
     }
@@ -1021,7 +1579,7 @@ function createSyncLineHandle(endpoint) {
 
 function updateSyncLineVisibility() {
   const advancedOpen = ui.advancedSettings.open;
-  const showHandles = advancedOpen && !drawingSyncLine;
+  const showHandles = advancedOpen && mode === "relative" && !drawingSyncLine;
   for (const handle of syncLineHandles) {
     if (!showHandles) {
       handle.dragging?.disable();
@@ -1030,8 +1588,7 @@ function updateSyncLineVisibility() {
     }
 
     setLayerVisibility(handle, true);
-    if (mode === "relative") handle.dragging?.enable();
-    else handle.dragging?.disable();
+    handle.dragging?.enable();
   }
   updateSyncLineHandleAppearance();
   if (syncLineLayer) setLayerVisibility(syncLineLayer, true);
@@ -1042,8 +1599,8 @@ function setSyncLine(line, resetRelativeTimeline = false) {
   updateSyncLineLayer();
   for (const track of tracks) {
     setTrackSyncPoint(track, syncLine);
-    setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
   }
+  fullTrackLayer.redraw();
   if (syncLineHandles.length === 0) {
     syncLineHandles.push(createSyncLineHandle("start"), createSyncLineHandle("end"));
   }
@@ -1200,11 +1757,13 @@ function trackCard(track) {
   track.cardGear = card.querySelector(".track-gear");
   track.cardTimes = card.querySelector(".track-times");
   track.cardDetail = card.querySelector(".track-metadata");
+  track.cardDetailsPanel = card.querySelector(".track-detail");
   const visibility = card.querySelector(".track-visibility");
+  track.cardVisibility = visibility;
   visibility.setAttribute("aria-label", `Show ${track.name} on map`);
   visibility.addEventListener("change", () => {
     track.visible = visibility.checked;
-    syncTrackVisibility(track);
+    syncTrackVisibility(track, true);
     updateDisciplineFilterButtons();
     fitVisibleTracks();
     refreshTimeline();
@@ -1218,8 +1777,7 @@ function setTrackDetailsExpanded(expanded) {
   ui.toggleTrackDetails.setAttribute("aria-expanded", String(expanded));
   ui.toggleTrackDetails.textContent = expanded ? "Hide all details" : "Show all details";
   for (const track of tracks) {
-    const details = track.card.querySelector(".track-detail");
-    details.hidden = !expanded;
+    track.cardDetailsPanel.hidden = !expanded;
     track.card.classList.toggle("track-card-expanded", expanded);
   }
 }
@@ -1260,23 +1818,24 @@ function gpsHoldNote(track) {
   return `${count} GPS jump${count === 1 ? "" : "s"} held at prior position${estimatedDuration}`;
 }
 
-function setTrackTimes(track) {
+function computeTrackTimes(track) {
   if (track.error) return;
-  track.card.classList.toggle("track-card-estimated", Boolean(track.approximate));
-  if (!track.finished) {
-    track.cardCompletion.textContent = "DNF";
-    track.cardCompletion.title = "Did not finish.";
-  }
   if (track.hasTimestamps) {
     if (track.timing) {
       setTrackError(track, `${track.name} timing is only for tracks without GPX timestamps.`);
       return;
     }
-    track.absoluteStart = track.points[0].timestamp;
-    track.absoluteEnd = track.points[track.points.length - 1].timestamp;
-    track.points.forEach((point) => {
-      point.elapsed = point.timestamp - track.absoluteStart;
-    });
+    const count = track.pointCount;
+    const rawTime = track.rawTime;
+    const start = rawTime[0];
+    track.absoluteStart = start;
+    track.absoluteEnd = rawTime[count - 1];
+    track.timestamp = rawTime;
+    const elapsed = track.elapsed && track.elapsed.length === count ? track.elapsed : new Float64Array(count);
+    for (let i = 0; i < count; i += 1) {
+      elapsed[i] = rawTime[i] - start;
+    }
+    track.elapsed = elapsed;
     track.timingReady = true;
   } else if (track.timing) {
     const startEpoch = Date.parse(track.timing.start) / 1000;
@@ -1285,6 +1844,15 @@ function setTrackTimes(track) {
     track.absoluteStart = startEpoch;
     track.absoluteEnd = startEpoch + track.durationSeconds;
     track.timingReady = true;
+  }
+}
+
+function renderTrackCardTimes(track) {
+  if (track.error || !track.card) return;
+  track.card.classList.toggle("track-card-estimated", Boolean(track.approximate));
+  if (!track.finished) {
+    track.cardCompletion.textContent = "DNF";
+    track.cardCompletion.title = "Did not finish.";
   }
   track.cardGear.textContent = track.gear ? `Gear: ${track.gear}` : "Gear: not provided";
   if (!track.timingReady) {
@@ -1295,7 +1863,7 @@ function setTrackTimes(track) {
     track.cardTimes.textContent = "Playback timing unavailable";
     setTrackMetadata(
       track,
-      `${track.points.length.toLocaleString()} points · timing unavailable; not played back`,
+      `${track.pointCount.toLocaleString()} points · timing unavailable; not played back`,
     );
     return;
   }
@@ -1303,7 +1871,7 @@ function setTrackTimes(track) {
     track.cardCompletion.textContent = track.finished ? "Unavailable" : "DNF";
     track.cardCompletion.title = "No audited completion timing is available.";
     track.cardTimes.textContent = "Completion timing unavailable";
-    setTrackMetadata(track, `${track.points.length.toLocaleString()} points · awaiting route audit timing`);
+    setTrackMetadata(track, `${track.pointCount.toLocaleString()} points · awaiting route audit timing`);
     return;
   }
   if (
@@ -1315,60 +1883,63 @@ function setTrackTimes(track) {
     track.cardCompletion.textContent = "Unavailable";
     track.cardCompletion.title = "No calculated or self-reported completion time is available.";
     track.cardTimes.textContent = "Completion timing unavailable";
-    setTrackMetadata(track, `${track.points.length.toLocaleString()} points · completion timing unavailable`);
+    setTrackMetadata(track, `${track.pointCount.toLocaleString()} points · completion timing unavailable`);
     return;
   }
-  if (track.timingReady) {
-    const completionStartTime = track.completionStartTime;
-    const completionTime = track.completionTime;
-    const completionDuration = track.completionDuration;
-    if (track.finished) {
-      track.cardCompletion.textContent = `${track.approximate ? "* " : ""}${formatDuration(completionDuration)}`;
-      track.cardCompletion.title = `${track.approximate ? "Estimated " : ""}duration from race start to finish.`;
-    }
-    track.cardTimes.textContent = !track.finished
-      ? `Start: ${formatClock(completionStartTime)} · Last recorded: ${formatClock(track.absoluteEnd)}`
-      : `Start: ${formatClock(completionStartTime)} · Finish: ${formatClock(completionTime)}`;
-    const timingDetails = [
-      track.approximate ? "Estimated timing" : "Recorded GPX timestamps",
-      gpsHoldNote(track),
-      !track.finished ? `DNF · ${formatDuration(track.dnfDuration)} to last recorded point` : "",
-    ].filter(Boolean);
-    setTrackMetadata(
-      track,
-      `${track.points.length.toLocaleString()} points · ${timingDetails.join(" · ")}`,
-    );
-  } else {
-    track.cardCompletion.textContent = track.finished ? "Unavailable" : "DNF";
-    track.cardCompletion.title =
-      track.finished ? "Completion duration unavailable" : "Did not finish.";
-    track.cardTimes.textContent = "Start and finish times unavailable";
-    setTrackMetadata(
-      track,
-      `${track.points.length.toLocaleString()} points · missing timing.start and timing.durationSeconds in the track manifest`,
-    );
+
+  const completionStartTime = track.completionStartTime;
+  const completionTime = track.completionTime;
+  const completionDuration = track.completionDuration;
+  if (track.finished) {
+    track.cardCompletion.textContent = `${track.approximate ? "* " : ""}${formatDuration(completionDuration)}`;
+    track.cardCompletion.title = `${track.approximate ? "Estimated " : ""}duration from race start to finish.`;
   }
+  track.cardTimes.textContent = !track.finished
+    ? `Start: ${formatClock(completionStartTime)} · Last recorded: ${formatClock(track.absoluteEnd)}`
+    : `Start: ${formatClock(completionStartTime)} · Finish: ${formatClock(completionTime)}`;
+  const timingDetails = [
+    track.approximate ? "Estimated timing" : "Recorded GPX timestamps",
+    gpsHoldNote(track),
+    !track.finished ? `DNF · ${formatDuration(track.dnfDuration)} to last recorded point` : "",
+  ].filter(Boolean);
+  setTrackMetadata(
+    track,
+    `${track.pointCount.toLocaleString()} points · ${timingDetails.join(" · ")}`,
+  );
 }
 
-function configureGpsSpikeCorrection(track, enabled) {
-  if (!track.sourcePoints) return;
-  track.points = track.sourcePoints.map((point) => ({ ...point }));
+function setTrackTimes(track) {
+  computeTrackTimes(track);
+  renderTrackCardTimes(track);
+}
+
+function configureGpsSpikeCorrection(track, enabled, redrawFull = false) {
+  if (!track.rawLat) return;
   track.hasTimestamps = track.sourceHasTimestamps;
   const nominalSampleSeconds =
-    track.hasTimestamps || !track.durationSeconds
+    track.hasTimestamps || !track.durationSeconds || track.pointCount < 2
       ? null
-      : track.durationSeconds / (track.points.length - 1);
-  track.gpsHolds = enabled ? detectGpsDropouts(track.points, nominalSampleSeconds) : [];
-  track.fullLine.setLatLngs(trackCoordinates(track));
-  setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
+      : track.durationSeconds / (track.pointCount - 1);
+  if (enabled) {
+    const result = detectGpsDropouts(track.rawLat, track.rawLon, track.rawTime, nominalSampleSeconds);
+    track.lat = result.lat;
+    track.lon = result.lon;
+    track.gpsHolds = result.holds;
+  } else {
+    track.lat = track.rawLat;
+    track.lon = track.rawLon;
+    track.gpsHolds = [];
+  }
+  buildTrackGeometry(track);
   track.lastIndex = -1;
   if (track.card) setTrackTimes(track);
+  if (redrawFull) fullTrackLayer.redraw();
 }
 
 function pointTime(track, index, activeMode) {
   return activeMode === "absolute"
-    ? track.points[index].timestamp
-    : track.points[index].elapsed - track.syncElapsed;
+    ? track.timestamp[index]
+    : track.elapsed[index] - track.syncElapsed;
 }
 
 function canPlaybackTrack(track) {
@@ -1391,37 +1962,36 @@ function shouldShowFullTrack(track) {
 }
 
 function getTimelineBounds() {
-  const readyTracks = tracks.filter(
-    (track) => track.visible && canPlaybackTrack(track),
-  );
-  if (readyTracks.length === 0) return null;
-  if (mode === "relative") {
-    const start = Math.min(
-      ...readyTracks.map((track) => track.points[0].elapsed - track.syncElapsed),
-    );
-    const end = Math.max(
-      ...readyTracks.map(
-        (track) => track.points[track.points.length - 1].elapsed - track.syncElapsed,
-      ),
-    );
-    return { start, end };
+  let start = Infinity;
+  let end = -Infinity;
+  let found = false;
+  for (const track of tracks) {
+    if (!track.visible || !canPlaybackTrack(track) || track.pointCount === 0) continue;
+    found = true;
+    if (mode === "relative") {
+      const s = track.elapsed[0] - track.syncElapsed;
+      const e = track.elapsed[track.pointCount - 1] - track.syncElapsed;
+      if (s < start) start = s;
+      if (e > end) end = e;
+    } else {
+      if (track.absoluteStart < start) start = track.absoluteStart;
+      if (track.absoluteEnd > end) end = track.absoluteEnd;
+    }
   }
-  return {
-    start: Math.min(...readyTracks.map((track) => track.absoluteStart)),
-    end: Math.max(...readyTracks.map((track) => track.absoluteEnd)),
-  };
-}
-
-function rebuildTrackPolyline(track, index, position) {
-  const coordinates = track.points.slice(0, index + 1).map((point) => [point.lat, point.lon]);
-  if (position && (coordinates.length === 0 || coordinates[coordinates.length - 1][0] !== position.lat || coordinates[coordinates.length - 1][1] !== position.lon)) {
-    coordinates.push([position.lat, position.lon]);
-  }
-  track.progressLine.setLatLngs(coordinates);
+  return found ? { start, end } : null;
 }
 
 function setMarkerVisible(track, visible) {
+  if (track.markerVisible === visible) return;
+  track.markerVisible = visible;
   track.marker.setOpacity(visible ? 1 : 0);
+}
+
+function setMarkerPosition(track, lat, lon) {
+  if (track.markerLat === lat && track.markerLon === lon) return;
+  track.markerLat = lat;
+  track.markerLon = lon;
+  track.marker.setLatLng([lat, lon]);
 }
 
 function setLayerVisibility(layer, visible) {
@@ -1430,11 +2000,13 @@ function setLayerVisibility(layer, visible) {
   else if (!visible && isVisible) map.removeLayer(layer);
 }
 
-function syncTrackVisibility(track) {
+function syncTrackVisibility(track, skipRedraw = false) {
   setLayerVisibility(track.marker, track.visible);
-  setLayerVisibility(track.progressLine, track.visible);
-  setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
-  if (track.visible) updateMap(true);
+  if (!skipRedraw) {
+    fullTrackLayer.redraw();
+    if (track.visible) updateMap(true);
+    else progressTrackLayer.redraw();
+  }
 }
 
 function setTrackNamePinned(track, pinned) {
@@ -1444,42 +2016,81 @@ function setTrackNamePinned(track, pinned) {
     direction: "top",
     offset: [0, -8],
     opacity: 0.95,
-    permanent: pinned && !track.error && track.points?.length > 0,
+    permanent: pinned && !track.error && track.pointCount > 0,
   });
+  if (!track.markerVisible) {
+    track.marker.setOpacity(0);
+  }
 }
 
 function findPosition(track, time) {
+  const count = track.pointCount;
+  const last = count - 1;
   const firstTime = pointTime(track, 0, mode);
-  const lastTime = pointTime(track, track.points.length - 1, mode);
+  const lastTime = pointTime(track, last, mode);
+  const out = track.posResult;
+
   if (time < firstTime) {
-    return { index: 0, position: track.points[0], started: false };
+    out.index = 0;
+    out.lat = track.lat[0];
+    out.lon = track.lon[0];
+    out.mx = track.mx[0];
+    out.my = track.my[0];
+    out.started = false;
+    return out;
   }
   if (time >= lastTime) {
-    const last = track.points.length - 1;
-    return { index: last, position: track.points[last], started: true };
+    out.index = last;
+    out.lat = track.lat[last];
+    out.lon = track.lon[last];
+    out.mx = track.mx[last];
+    out.my = track.my[last];
+    out.started = true;
+    return out;
   }
 
   let low = 0;
-  let high = track.points.length - 1;
+  let high = last;
+  const hint = track.lastIndex;
+  if (hint >= 0 && hint < last) {
+    const hintTime = pointTime(track, hint, mode);
+    if (hintTime <= time) {
+      let step = hint;
+      const scanLimit = Math.min(last, hint + 16);
+      while (step < scanLimit && pointTime(track, step + 1, mode) <= time) {
+        step += 1;
+      }
+      if (step < last && pointTime(track, step + 1, mode) > time) {
+        low = step;
+        high = step + 1;
+      } else {
+        low = step;
+      }
+    } else {
+      high = hint;
+    }
+  }
+
   while (low + 1 < high) {
-    const middle = Math.floor((low + high) / 2);
+    const middle = (low + high) >> 1;
     if (pointTime(track, middle, mode) <= time) low = middle;
     else high = middle;
   }
 
-  const first = track.points[low];
-  const second = track.points[high];
   const firstTimeAt = pointTime(track, low, mode);
   const secondTimeAt = pointTime(track, high, mode);
   const fraction = secondTimeAt > firstTimeAt ? (time - firstTimeAt) / (secondTimeAt - firstTimeAt) : 0;
-  return {
-    index: low,
-    started: true,
-    position: {
-      lat: first.lat + (second.lat - first.lat) * fraction,
-      lon: first.lon + (second.lon - first.lon) * fraction,
-    },
-  };
+  const lat0 = track.lat[low];
+  const lon0 = track.lon[low];
+  const mx0 = track.mx[low];
+  const my0 = track.my[low];
+  out.index = low;
+  out.started = true;
+  out.lat = lat0 + (track.lat[high] - lat0) * fraction;
+  out.lon = lon0 + (track.lon[high] - lon0) * fraction;
+  out.mx = mx0 + (track.mx[high] - mx0) * fraction;
+  out.my = my0 + (track.my[high] - my0) * fraction;
+  return out;
 }
 
 function createLeaderboardRow(track) {
@@ -1499,6 +2110,8 @@ function createLeaderboardRow(track) {
   color.style.background = participantDotBackground(track);
   color.style.borderColor = participantDotBorderColor(track);
   row.append(place, name, completion, color);
+  row._place = place;
+  row._completion = completion;
   return row;
 }
 
@@ -1530,37 +2143,79 @@ function setLeaderboardCollapsed(collapsed) {
     `${collapsed ? "Expand" : "Collapse"} leaderboard`,
   );
   ui.leaderboardCollapse.textContent = collapsed ? "+" : "-";
+  if (!collapsed && leaderboardDirty) {
+    updateLeaderboard(false);
+  }
 }
 
-function updateLeaderboard(positionStates) {
-  const entries = positionStates
-    .map(({ track, state }) => {
-      const finishTime =
-        mode === "relative"
-          ? track.completionTime - track.absoluteStart - track.syncElapsed
-          : track.completionTime;
-      const trackEndTime = pointTime(track, track.points.length - 1, mode);
-      const raceStartTime = mode === "relative" ? 0 : track.completionStartTime;
-      return {
-        track,
-        progress:
-          currentTime < raceStartTime
-            ? 0
-            : getTwoCenterProgress(state.position, triangulationContext),
-        finished: track.finished && currentTime >= finishTime,
-        didNotFinish: !track.finished && currentTime >= trackEndTime,
-      };
-    });
+function leaderboardStatesEqual(previous, nextMode, nextEmptyMessage, ranking) {
+  if (
+    !previous ||
+    previous.mode !== nextMode ||
+    previous.emptyMessage !== nextEmptyMessage ||
+    previous.items.length !== ranking.length
+  ) {
+    return false;
+  }
+  const prevItems = previous.items;
+  for (let i = 0; i < ranking.length; i += 1) {
+    const a = prevItems[i];
+    const b = ranking[i];
+    if (a.name !== b.track.name || a.finished !== b.finished || a.didNotFinish !== b.didNotFinish) {
+      return false;
+    }
+  }
+  return true;
+}
 
-  const compareFinishers = (first, second) =>
-    first.track.completionDuration - second.track.completionDuration ||
-    first.track.order - second.track.order;
-  const compareDnfs = (first, second) =>
-    second.track.dnfDuration - first.track.dnfDuration ||
-    first.track.order - second.track.order;
+function updateLeaderboard(animate = true) {
+  const wasHidden = ui.leaderboard.hidden;
+  ui.leaderboard.hidden = false;
+  if (ui.leaderboardContent.hidden) {
+    leaderboardDirty = true;
+    return;
+  }
+  leaderboardDirty = false;
+
+  const entries = [];
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i];
+    if (!track.visible || !canPlaybackTrack(track) || !track.completionCalculated || track.pointCount === 0) {
+      continue;
+    }
+    const finishTime =
+      mode === "relative"
+        ? track.completionTime - track.absoluteStart - track.syncElapsed
+        : track.completionTime;
+    const trackEndTime = pointTime(track, track.pointCount - 1, mode);
+    const raceStartTime = mode === "relative" ? 0 : track.completionStartTime;
+    const render = track.renderState;
+    entries.push({
+      track,
+      progress:
+        mode === "relative" && currentTime >= raceStartTime && triangulationContext
+          ? getTwoCenterProgress(render.tipLat, render.tipLon, triangulationContext)
+          : 0,
+      finished: track.finished && Number.isFinite(finishTime) && currentTime >= finishTime,
+      didNotFinish: !track.finished && currentTime >= trackEndTime,
+    });
+  }
+
+  const compareFinishers = (first, second) => {
+    const a = Number.isFinite(first.track.completionDuration) ? first.track.completionDuration : Infinity;
+    const b = Number.isFinite(second.track.completionDuration) ? second.track.completionDuration : Infinity;
+    return a - b || first.track.order - second.track.order;
+  };
+  const compareDnfs = (first, second) => {
+    const a = Number.isFinite(first.track.dnfDuration) ? first.track.dnfDuration : -Infinity;
+    const b = Number.isFinite(second.track.dnfDuration) ? second.track.dnfDuration : -Infinity;
+    return b - a || first.track.order - second.track.order;
+  };
   const compareResult = (first, second) => {
-    if (first.didNotFinish !== second.didNotFinish) return first.didNotFinish ? 1 : -1;
-    return first.didNotFinish ? compareDnfs(first, second) : compareFinishers(first, second);
+    const firstDnf = !first.track.finished;
+    const secondDnf = !second.track.finished;
+    if (firstDnf !== secondDnf) return firstDnf ? 1 : -1;
+    return firstDnf ? compareDnfs(first, second) : compareFinishers(first, second);
   };
   const compareProgress = (first, second) => {
     if (first.didNotFinish !== second.didNotFinish) return first.didNotFinish ? 1 : -1;
@@ -1569,25 +2224,30 @@ function updateLeaderboard(positionStates) {
     if (first.finished) return compareFinishers(first, second);
     return second.progress - first.progress || first.track.order - second.track.order;
   };
-  const ranking = [...entries].sort(
-    mode === "absolute"
-      ? compareResult
-      : compareProgress,
-  );
 
-  const wasHidden = ui.leaderboard.hidden;
-  ui.leaderboard.hidden = false;
-  const signature = JSON.stringify(
-    ranking.map(({ track, finished, didNotFinish }) => [track.name, finished, didNotFinish]),
-  );
-  if (signature === lastLeaderboardSignature) return;
-  lastLeaderboardSignature = signature;
+  entries.sort(mode === "absolute" ? compareResult : compareProgress);
 
-  const existingRows = new Map(
-    Array.from(ui.leaderboardList.children, (row) => [row.dataset.participant, row]),
-  );
+  const emptyMessage = tracks.some((track) => track.visible && !track.completionCalculated)
+    ? "Unverified routes are excluded from the leaderboard."
+    : "No visible participants.";
+
+  if (leaderboardStatesEqual(lastLeaderboardState, mode, emptyMessage, entries)) return;
+  lastLeaderboardState = {
+    mode,
+    emptyMessage,
+    items: entries.map(({ track, finished, didNotFinish }) => ({
+      name: track.name,
+      finished,
+      didNotFinish,
+    })),
+  };
+
+  const existingRows = new Map();
+  for (const row of ui.leaderboardList.children) {
+    existingRows.set(row.dataset.participant, row);
+  }
   const previousPositions = new Map();
-  if (!wasHidden && !ui.leaderboardContent.hidden) {
+  if (animate && !wasHidden && !ui.leaderboardContent.hidden) {
     for (const row of existingRows.values()) {
       previousPositions.set(row, row.getBoundingClientRect().top);
     }
@@ -1596,15 +2256,13 @@ function updateLeaderboard(positionStates) {
     for (const animation of row.getAnimations?.() ?? []) animation.cancel();
   }
 
-  const rows = ranking.map(({ track, finished, didNotFinish }, index) => {
+  const rankPrefix = mode === "absolute" ? "Completion result" : "Two-center angle";
+  const rows = entries.map(({ track, finished, didNotFinish }, index) => {
     const row = existingRows.get(track.name) ?? createLeaderboardRow(track);
-    const place = row.querySelector(".leaderboard-place");
+    const place = row._place;
     place.textContent = String(index + 1);
-    place.setAttribute(
-      "aria-label",
-      `${mode === "absolute" ? "Completion result" : "Two-center angle"} rank ${index + 1}`,
-    );
-    const completion = row.querySelector(".leaderboard-time");
+    place.setAttribute("aria-label", `${rankPrefix} rank ${index + 1}`);
+    const completion = row._completion;
     completion.textContent = didNotFinish
       ? "DNF"
       : finished
@@ -1618,63 +2276,95 @@ function updateLeaderboard(positionStates) {
     return row;
   });
   ui.leaderboardList.replaceChildren(...rows);
-  ui.leaderboardEmpty.hidden = ranking.length > 0;
-  ui.leaderboardEmpty.textContent = tracks.some(
-    (track) => track.visible && !track.completionCalculated,
-  )
-    ? "Unverified routes are excluded from the leaderboard."
-    : "No visible participants.";
-  animateLeaderboardRows(rows, previousPositions);
+  ui.leaderboardEmpty.hidden = entries.length > 0;
+  ui.leaderboardEmpty.textContent = emptyMessage;
+  if (animate) animateLeaderboardRows(rows, previousPositions);
 }
 
 function updateMap(force = false) {
-  const positionStates = [];
-  for (const track of tracks) {
+  let progressDirty = force;
+
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i];
+    const render = track.renderState;
+
     if (!track.visible || (track.error && !track.relativePlaybackUnavailable)) {
       setMarkerVisible(track, false);
-      track.progressLine.setLatLngs([]);
+      if (render.started) {
+        render.started = false;
+        progressDirty = true;
+      }
       continue;
     }
+
     if (!canPlaybackTrack(track)) {
+      if (render.started) {
+        render.started = false;
+        progressDirty = true;
+      }
       if (!track.relativePlaybackUnavailable) {
         setMarkerVisible(track, false);
-        track.progressLine.setLatLngs([]);
         continue;
       }
-      track.progressLine.setLatLngs([]);
-      setLayerVisibility(track.fullLine, true);
-      const lastPoint = track.points[track.points.length - 1];
-      if (lastPoint) {
-        track.marker.setLatLng([lastPoint.lat, lastPoint.lon]);
+      if (track.pointCount > 0) {
+        const last = track.pointCount - 1;
+        setMarkerPosition(track, track.lat[last], track.lon[last]);
         setMarkerVisible(track, true);
       } else {
         setMarkerVisible(track, false);
       }
       continue;
     }
-    if (track.relativePlaybackUnavailable && mode === "relative") {
-      setLayerVisibility(track.fullLine, true);
-    }
+
     const state = findPosition(track, currentTime);
     if (!state) {
       setMarkerVisible(track, false);
-      track.progressLine.setLatLngs([]);
+      if (render.started) {
+        render.started = false;
+        progressDirty = true;
+      }
       continue;
     }
-    if (track.completionCalculated) positionStates.push({ track, state });
-    track.marker.setLatLng([state.position.lat, state.position.lon]);
+
+    setMarkerPosition(track, state.lat, state.lon);
     setMarkerVisible(track, true);
+
     if (!state.started) {
-      track.progressLine.setLatLngs([]);
+      if (render.started) {
+        render.started = false;
+        progressDirty = true;
+      }
+      render.index = 0;
+      render.tipLat = state.lat;
+      render.tipLon = state.lon;
+      render.tipMx = state.mx;
+      render.tipMy = state.my;
       track.lastIndex = -1;
       continue;
     }
-    if (force || state.index !== track.lastIndex) {
-      rebuildTrackPolyline(track, state.index, state.position);
+
+    if (
+      force ||
+      !render.started ||
+      state.index !== track.lastIndex ||
+      render.tipLat !== state.lat ||
+      render.tipLon !== state.lon
+    ) {
+      render.started = true;
+      render.index = state.index;
+      render.tipLat = state.lat;
+      render.tipLon = state.lon;
+      render.tipMx = state.mx;
+      render.tipMy = state.my;
       track.lastIndex = state.index;
+      progressDirty = true;
     }
   }
-  updateLeaderboard(positionStates);
+
+  if (progressDirty) {
+    progressTrackLayer.redraw();
+  }
+  updateLeaderboard(true);
 }
 
 function updateClock(force = false) {
@@ -1682,6 +2372,7 @@ function updateClock(force = false) {
   if (!force && second === lastClockSecond && mode === lastClockMode) return;
   lastClockSecond = second;
   lastClockMode = mode;
+  ui.clock.classList.toggle("clock-absolute", mode === "absolute");
   const playbackTime =
     mode === "absolute" ? formatClock(currentTime) : formatRelativeTime(currentTime);
   ui.elapsed.textContent = playbackTime;
@@ -1705,6 +2396,7 @@ function refreshTimeline(resetPosition = false) {
     ui.reset.disabled = true;
     ui.seek.disabled = true;
     ui.seek.max = "0";
+    ui.clock.classList.remove("clock-absolute");
     ui.clock.textContent = "--:--:--";
     ui.elapsed.textContent = "00:00:00";
     ui.status.textContent =
@@ -1715,16 +2407,20 @@ function refreshTimeline(resetPosition = false) {
           : hasStaticTracks
             ? "Routes without usable timing or a relative start are shown as full tracks with racer markers at their ends; they are not played back."
             : "Add timing.start and timing.durationSeconds for untimed tracks in the track manifest to enable playback.";
+    fullTrackLayer.redraw();
     updateMap(true);
     return;
   }
 
   rangeStart = bounds.start;
   rangeEnd = bounds.end;
-  ui.seek.max = String(Math.ceil(rangeEnd - rangeStart));
-  ui.syncPositionMarker.hidden = mode !== "relative";
-  if (mode === "relative") {
-    ui.syncPositionMarker.style.left = `${(-rangeStart / Number(ui.seek.max)) * 100}%`;
+  const maxSeek = Math.ceil(rangeEnd - rangeStart);
+  ui.seek.max = String(maxSeek);
+  const syncRatio = mode === "relative" && maxSeek > 0 ? -rangeStart / maxSeek : NaN;
+  const showSyncMarker = Number.isFinite(syncRatio) && syncRatio >= 0 && syncRatio <= 1;
+  ui.syncPositionMarker.hidden = !showSyncMarker;
+  if (showSyncMarker) {
+    ui.syncPositionMarker.style.left = `calc(8px + (100% - 16px) * ${syncRatio})`;
   }
   ui.seek.disabled = false;
   ui.play.disabled = false;
@@ -1755,6 +2451,7 @@ function refreshTimeline(resetPosition = false) {
     statusMessages.push("Route audit issues are shown in participant details and do not block timed playback.");
   }
   ui.status.textContent = statusMessages.join(" ");
+  fullTrackLayer.redraw();
   updateClock(true);
   updateMap(true);
 }
@@ -1769,7 +2466,8 @@ function pause() {
 
 function animate(now) {
   if (!playing) return;
-  const deltaSeconds = lastFrameAt === null ? 0 : (now - lastFrameAt) / 1000;
+  const deltaSeconds =
+    lastFrameAt === null ? 0 : Math.min(MAX_FRAME_DELTA_SECONDS, Math.max(0, (now - lastFrameAt) / 1000));
   lastFrameAt = now;
   currentTime = Math.min(rangeEnd, currentTime + deltaSeconds * Number(ui.speed.value));
   updateClock();
@@ -1826,11 +2524,7 @@ function setDefaultPlaybackSpeed() {
   setSpeedLabel();
 }
 
-function trackCoordinates(track) {
-  return track.points.map((point) => [point.lat, point.lon]);
-}
-
-async function loadTrack(definition) {
+async function loadTrack(definition, bundleMap) {
   const track = {
     ...definition,
     durationSeconds: definition.timing?.durationSeconds ?? null,
@@ -1841,22 +2535,31 @@ async function loadTrack(definition) {
     error: null,
     lastIndex: -1,
     gpsHolds: [],
-    sourcePoints: null,
+    pointCount: 0,
+    rawLat: null,
+    rawLon: null,
+    rawTime: null,
+    lat: null,
+    lon: null,
+    timestamp: null,
+    elapsed: null,
+    mx: null,
+    my: null,
+    bounds: null,
+    minMx: Infinity,
+    maxMx: -Infinity,
+    minMy: Infinity,
+    maxMy: -Infinity,
+    simplifiedCache: null,
+    simpleCursor: 0,
     sourceHasTimestamps: false,
+    markerVisible: false,
+    markerLat: NaN,
+    markerLon: NaN,
+    posResult: { index: 0, lat: 0, lon: 0, mx: 0, my: 0, started: false },
+    renderState: { started: false, index: 0, tipLat: 0, tipLon: 0, tipMx: 0, tipMy: 0 },
   };
   tracks.push(track);
-  track.fullLine = L.polyline([], {
-    color: track.color,
-    opacity: 0.28,
-    weight: 1.0,
-    renderer: L.canvas(),
-  });
-  track.progressLine = L.polyline([], {
-    color: track.color,
-    opacity: 0.95,
-    weight: 1.5,
-    renderer: L.canvas(),
-  }).addTo(map);
   track.marker = L.marker([0, 0], {
     pane: "markerPane",
     icon: participantMarkerIcon(track),
@@ -1864,24 +2567,29 @@ async function loadTrack(definition) {
     keyboard: false,
   }).addTo(map);
   try {
-    const response = await fetch(new URL(definition.file, trackManifestUrl));
-    if (!response.ok) throw new Error(`Could not load GPX (${response.status} ${response.statusText}).`);
-    const parsed = parseGpx(await response.text());
+    let parsed = bundleMap?.get(definition.file) ?? null;
+    if (!parsed) {
+      const response = await fetch(new URL(definition.file, trackManifestUrl));
+      if (!response.ok) throw new Error(`Could not load GPX (${response.status} ${response.statusText}).`);
+      parsed = parseGpx(await response.text());
+    }
     track.name = definition.name;
-    track.sourcePoints = parsed.points;
+    track.rawLat = parsed.lat;
+    track.rawLon = parsed.lon;
+    track.rawTime = parsed.time;
+    track.pointCount = parsed.pointCount;
     track.sourceHasTimestamps = parsed.hasTimestamps;
-    configureGpsSpikeCorrection(track, ui.gpsSpikeCorrection.checked);
+    configureGpsSpikeCorrection(track, ui.gpsSpikeCorrection.checked, false);
   } catch (error) {
     track.error = error instanceof Error ? error.message : "Could not load this GPX file.";
-    track.points = [];
+    track.pointCount = 0;
   }
   setTrackNamePinned(track, ui.pinNames.checked);
   track.card = trackCard(track);
   if (!track.error) setTrackTimes(track);
   track.relativePlaybackUnavailable = !track.timingReady;
   if (track.error) setTrackError(track, track.error);
-  else if (track.relativePlaybackUnavailable) setTrackTimes(track);
-  setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
+  else if (track.relativePlaybackUnavailable) renderTrackCardTimes(track);
 }
 
 function sortParticipantList() {
@@ -1893,12 +2601,17 @@ function sortParticipantList() {
       return first.completionCalculated ? -1 : 1;
     }
     if (first.timingReady !== second.timingReady) return first.timingReady ? -1 : 1;
-    if (first.timingReady && !first.relativePlaybackUnavailable) {
+    if (
+      first.timingReady &&
+      !first.relativePlaybackUnavailable &&
+      first.completionCalculated &&
+      second.completionCalculated
+    ) {
       if (first.finished !== second.finished) return first.finished ? -1 : 1;
       const durationDifference = first.finished
         ? first.completionDuration - second.completionDuration
         : second.dnfDuration - first.dnfDuration;
-      if (durationDifference !== 0) return durationDifference;
+      if (Number.isFinite(durationDifference) && durationDifference !== 0) return durationDifference;
     }
     return first.order - second.order;
   });
@@ -1926,8 +2639,8 @@ function toggleDisciplineVisibility(discipline) {
   const visible = !disciplineTracks.every((track) => track.visible);
   for (const track of disciplineTracks) {
     track.visible = visible;
-    track.card.querySelector(".track-visibility").checked = visible;
-    syncTrackVisibility(track);
+    track.cardVisibility.checked = visible;
+    syncTrackVisibility(track, true);
   }
   updateDisciplineFilterButtons();
   fitVisibleTracks();
@@ -1936,11 +2649,22 @@ function toggleDisciplineVisibility(discipline) {
 }
 
 function fitVisibleTracks() {
-  const visiblePoints = tracks
-    .filter((track) => track.visible && !track.error)
-    .flatMap((track) => track.points || []);
-  if (visiblePoints.length === 0) return;
-  const bounds = L.latLngBounds(visiblePoints.map((point) => [point.lat, point.lon]));
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let hasBounds = false;
+  for (const track of tracks) {
+    if (!track.visible || track.error || !track.bounds) continue;
+    const [bMinLat, bMaxLat, bMinLon, bMaxLon] = track.bounds;
+    if (bMinLat < minLat) minLat = bMinLat;
+    if (bMaxLat > maxLat) maxLat = bMaxLat;
+    if (bMinLon < minLon) minLon = bMinLon;
+    if (bMaxLon > maxLon) maxLon = bMaxLon;
+    hasBounds = true;
+  }
+  if (!hasBounds) return;
+  const bounds = L.latLngBounds([minLat, minLon], [maxLat, maxLon]);
   if (bounds.isValid()) map.fitBounds(bounds.pad(0.08), { maxZoom: 15 });
 }
 
@@ -1959,16 +2683,20 @@ ui.toggleTrackDetails.addEventListener("click", () => {
   const expanded = ui.toggleTrackDetails.getAttribute("aria-expanded") !== "true";
   setTrackDetailsExpanded(expanded);
 });
-ui.advancedSettings.addEventListener("toggle", updateSyncLineVisibility);
+ui.advancedSettings.addEventListener("toggle", () => {
+  if (!ui.advancedSettings.open && drawingSyncLine) {
+    cancelSyncLineDrawing();
+    return;
+  }
+  updateSyncLineVisibility();
+});
 map.on("click", handleSyncLineMapClick);
 map.on("mousemove", handleSyncLineMapMove);
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") cancelSyncLineDrawing();
 });
 ui.showFullTrack.addEventListener("change", () => {
-  for (const track of tracks) {
-    setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
-  }
+  fullTrackLayer.redraw();
 });
 ui.pinNames.addEventListener("change", () => {
   for (const track of tracks) setTrackNamePinned(track, ui.pinNames.checked);
@@ -1979,9 +2707,10 @@ ui.leaderboardCollapse.addEventListener("click", () => {
 ui.gpsSpikeCorrection.addEventListener("change", () => {
   pause();
   for (const track of tracks) {
-    configureGpsSpikeCorrection(track, ui.gpsSpikeCorrection.checked);
+    configureGpsSpikeCorrection(track, ui.gpsSpikeCorrection.checked, false);
     setTrackSyncPoint(track, syncLine);
   }
+  fullTrackLayer.redraw();
   refreshTimeline(mode === "relative");
 });
 ui.reset.addEventListener("click", () => {
@@ -1991,8 +2720,8 @@ ui.reset.addEventListener("click", () => {
   updateMap(true);
 });
 ui.seek.addEventListener("input", () => {
-  currentTime = rangeStart + Number(ui.seek.value);
-  updateClock();
+  currentTime = Math.min(rangeEnd, Math.max(rangeStart, rangeStart + Number(ui.seek.value)));
+  updateClock(true);
   updateMap(true);
 });
 ui.speed.addEventListener("input", setSpeedLabel);
@@ -2000,9 +2729,6 @@ ui.mode.addEventListener("change", () => {
   const progress = rangeEnd > rangeStart ? (currentTime - rangeStart) / (rangeEnd - rangeStart) : 0;
   mode = ui.mode.value;
   updateSyncLineControls();
-  for (const track of tracks) {
-    setLayerVisibility(track.fullLine, shouldShowFullTrack(track));
-  }
   const bounds = getTimelineBounds();
   if (bounds) currentTime = bounds.start + progress * (bounds.end - bounds.start);
   refreshTimeline();
@@ -2016,7 +2742,10 @@ async function initialize() {
     const viewState = resolveViewSelection(catalog);
     populateViewControls(catalog);
     bindViewControls();
-    const manifest = await loadTrackManifest(catalog);
+    const [manifest, bundleMap] = await Promise.all([
+      loadTrackManifest(catalog),
+      fetchTrackBundle(),
+    ]);
     const shareState = readShareState(manifest);
     if (viewSelection.kind === "racer") {
       mode = DEFAULT_MODE;
@@ -2030,19 +2759,14 @@ async function initialize() {
     defaultSyncLine = copySyncLine(manifest.syncLine);
     const definitions = manifest.tracks;
     ui.trackCount.textContent = String(definitions.length);
-    await Promise.all(definitions.map((definition) => loadTrack(definition)));
-    const coursePoints = tracks
-      .filter((track) => !track.error && track.points.length > 0)
-      .flatMap((track) => track.points);
-    if (coursePoints.length > 0) {
-      triangulationContext = createTwoCenterContext(coursePoints, defaultSyncLine);
-    }
+    await Promise.all(definitions.map((definition) => loadTrack(definition, bundleMap)));
+    triangulationContext = createTwoCenterContext(tracks, defaultSyncLine);
     for (const track of tracks) calculateTrackCompletion(track, defaultSyncLine);
     ui.toggleTrackDetails.disabled = false;
     if (shareState.participantNames) {
       for (const track of tracks) {
         track.visible = shareState.participantNames.has(track.name);
-        track.card.querySelector(".track-visibility").checked = track.visible;
+        track.cardVisibility.checked = track.visible;
       }
     }
     updateDisciplineFilterButtons();
@@ -2056,7 +2780,7 @@ async function initialize() {
     setSyncLine(shareState.syncLine);
     sortParticipantList();
     for (const track of tracks) {
-      if (!track.visible) syncTrackVisibility(track);
+      if (!track.visible) syncTrackVisibility(track, true);
     }
     updateSyncLineControls();
     setDefaultPlaybackSpeed();

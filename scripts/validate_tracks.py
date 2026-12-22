@@ -170,36 +170,86 @@ def find_crossings(points, timestamps, sync_line):
     ]
 
 
-def load_route_data(track, manifest_path):
+def parse_gpx_file(path, cache=None):
+    cache_key = str(path)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError) as error:
+        parsed = {"parse_error": error}
+        if cache is not None:
+            cache[cache_key] = parsed
+        return parsed
+
+    if local_name(root.tag) != "gpx":
+        parsed = {"bad_root": True}
+        if cache is not None:
+            cache[cache_key] = parsed
+        return parsed
+
+    points = []
+    timestamps = []
+    invalid_lat_indices = []
+    invalid_lon_indices = []
+    invalid_time_indices = []
+    has_invalid_coord = False
+    has_invalid_time = False
+    index = 0
+    for element in root.iter():
+        if local_name(element.tag) != "trkpt":
+            continue
+        index += 1
+        latitude = point_coordinate(element, "lat")
+        longitude = point_coordinate(element, "lon")
+        if latitude is None or not -90 <= latitude <= 90:
+            invalid_lat_indices.append(index)
+            has_invalid_coord = True
+        if longitude is None or not -180 <= longitude <= 180:
+            invalid_lon_indices.append(index)
+            has_invalid_coord = True
+        points.append((latitude, longitude))
+
+        time_element = next((child for child in element if local_name(child.tag) == "time"), None)
+        if time_element is None:
+            timestamps.append(None)
+            continue
+        timestamp = parse_iso_datetime(time_element.text)
+        if timestamp is None:
+            invalid_time_indices.append(index)
+            has_invalid_time = True
+            timestamps.append(None)
+        else:
+            timestamps.append(timestamp.timestamp())
+
+    parsed = {
+        "parse_error": None,
+        "bad_root": False,
+        "points": points,
+        "timestamps": timestamps,
+        "invalid_lat_indices": invalid_lat_indices,
+        "invalid_lon_indices": invalid_lon_indices,
+        "invalid_time_indices": invalid_time_indices,
+        "has_invalid_coord": has_invalid_coord,
+        "has_invalid_time": has_invalid_time,
+    }
+    if cache is not None:
+        cache[cache_key] = parsed
+    return parsed
+
+
+def load_route_data(track, manifest_path, gpx_cache=None):
     path = resolve_track_gpx_path(track.get("file"), manifest_path)
     if path is None or not path.is_file():
         return None
-    try:
-        root = ET.parse(path).getroot()
-    except (OSError, ET.ParseError):
+    parsed = parse_gpx_file(path, cache=gpx_cache)
+    if parsed.get("parse_error") is not None or parsed.get("bad_root"):
         return None
-    if local_name(root.tag) != "gpx":
+    points = parsed["points"]
+    point_times = parsed["timestamps"]
+    if len(points) < 2 or parsed["has_invalid_coord"]:
         return None
-
-    point_elements = [element for element in root.iter() if local_name(element.tag) == "trkpt"]
-    if len(point_elements) < 2:
-        return None
-    points = []
-    point_times = []
-    for element in point_elements:
-        latitude = point_coordinate(element, "lat")
-        longitude = point_coordinate(element, "lon")
-        if (
-            latitude is None
-            or longitude is None
-            or not -90 <= latitude <= 90
-            or not -180 <= longitude <= 180
-        ):
-            return None
-        points.append((latitude, longitude))
-        time_element = next((child for child in element if local_name(child.tag) == "time"), None)
-        parsed_time = parse_iso_datetime(time_element.text if time_element is not None else None)
-        point_times.append(parsed_time.timestamp() if parsed_time else None)
 
     timed_count = sum(value is not None for value in point_times)
     if timed_count == len(points):
@@ -571,7 +621,7 @@ def unavailable_route_audit(label, message):
     }
 
 
-def audit_track_route(track, manifest_path, sync_line, label):
+def audit_track_route(track, manifest_path, sync_line, label, gpx_cache=None):
     if (
         not isinstance(sync_line, (list, tuple))
         or len(sync_line) != 2
@@ -589,7 +639,7 @@ def audit_track_route(track, manifest_path, sync_line, label):
             label,
             f"{label}: route could not be audited because the syncLine is invalid.",
         )
-    route = load_route_data(track, manifest_path)
+    route = load_route_data(track, manifest_path, gpx_cache=gpx_cache)
     if route is None:
         return unavailable_route_audit(
             label,
@@ -641,7 +691,7 @@ def resolve_track_gpx_path(filename, manifest_path):
     return path
 
 
-def validate_track_file(track, label, timing, has_timing_metadata, manifest_path, errors):
+def validate_track_file(track, label, timing, has_timing_metadata, manifest_path, errors, gpx_cache=None):
     filename = track.get("file")
     path = resolve_track_gpx_path(filename, manifest_path)
     if path is None:
@@ -653,41 +703,28 @@ def validate_track_file(track, label, timing, has_timing_metadata, manifest_path
         errors.append(f"{label}: {filename} does not exist.")
         return
 
-    try:
-        root = ET.parse(path).getroot()
-    except (OSError, ET.ParseError) as error:
-        errors.append(f"{label}: {filename} is not valid XML ({error}).")
+    parsed = parse_gpx_file(path, cache=gpx_cache)
+    if parsed.get("parse_error") is not None:
+        errors.append(f"{label}: {filename} is not valid XML ({parsed['parse_error']}).")
         return
 
-    if local_name(root.tag) != "gpx":
+    if parsed.get("bad_root"):
         errors.append(f"{label}: {filename} must have a GPX root element.")
         return
 
-    points = [element for element in root.iter() if local_name(element.tag) == "trkpt"]
+    points = parsed["points"]
     if len(points) < 2:
         errors.append(f"{label}: {filename} must contain at least two track points.")
         return
 
-    timestamps = []
-    for index, point in enumerate(points, start=1):
-        latitude = point_coordinate(point, "lat")
-        longitude = point_coordinate(point, "lon")
-        if latitude is None or not -90 <= latitude <= 90:
-            errors.append(f"{label}: {filename} point {index} has an invalid latitude.")
-        if longitude is None or not -180 <= longitude <= 180:
-            errors.append(f"{label}: {filename} point {index} has an invalid longitude.")
+    for index in parsed["invalid_lat_indices"]:
+        errors.append(f"{label}: {filename} point {index} has an invalid latitude.")
+    for index in parsed["invalid_lon_indices"]:
+        errors.append(f"{label}: {filename} point {index} has an invalid longitude.")
+    for index in parsed["invalid_time_indices"]:
+        errors.append(f"{label}: {filename} point {index} has an invalid or timezone-free timestamp.")
 
-        time_element = next((child for child in point if local_name(child.tag) == "time"), None)
-        if time_element is None:
-            timestamps.append(None)
-            continue
-        timestamp = parse_iso_datetime(time_element.text)
-        if timestamp is None:
-            errors.append(f"{label}: {filename} point {index} has an invalid or timezone-free timestamp.")
-            timestamps.append(None)
-        else:
-            timestamps.append(timestamp)
-
+    timestamps = parsed["timestamps"]
     timed_count = sum(timestamp is not None for timestamp in timestamps)
     if timed_count not in (0, len(points)):
         errors.append(f"{label}: {filename} must have timestamps on every point or none.")
@@ -703,7 +740,7 @@ def validate_track_file(track, label, timing, has_timing_metadata, manifest_path
             errors.append(f"{label}: {filename} has no point timestamps and needs timing.start and timing.durationSeconds.")
 
 
-def validate_manifest(manifest_path, strict=True, audit_reports=None):
+def validate_manifest(manifest_path, strict=True, audit_reports=None, gpx_cache=None):
     errors = []
     label_prefix = str(manifest_path.relative_to(ROOT))
     expected_event_date = event_date_for_manifest(manifest_path)
@@ -857,10 +894,10 @@ def validate_manifest(manifest_path, strict=True, audit_reports=None):
                     errors.append(f"{track_label}: timing.durationSeconds must be a positive number.")
 
         if len(errors) == track_error_count:
-            validate_track_file(track, track_label, timing, has_timing_metadata, manifest_path, errors)
+            validate_track_file(track, track_label, timing, has_timing_metadata, manifest_path, errors, gpx_cache=gpx_cache)
 
         if parsed_sync_line is not None:
-            route_audit = audit_track_route(track, manifest_path, parsed_sync_line, track_label)
+            route_audit = audit_track_route(track, manifest_path, parsed_sync_line, track_label, gpx_cache=gpx_cache)
             date_issue = route_start_date_issue(route_audit, expected_event_date)
             if date_issue:
                 route_audit["errors"].append(date_issue)
@@ -916,6 +953,7 @@ def validate_catalog():
 def validate(by_date_only=False, strict=True):
     errors = []
     audit_reports = []
+    gpx_cache = {}
     errors.extend(validate_catalog())
 
     for event_dir in sorted(BY_DATE_DIR.iterdir()):
@@ -928,6 +966,7 @@ def validate(by_date_only=False, strict=True):
                     manifest_path,
                     strict=strict,
                     audit_reports=audit_reports,
+                    gpx_cache=gpx_cache,
                 )
             )
 
@@ -937,7 +976,7 @@ def validate(by_date_only=False, strict=True):
                 continue
             manifest_path = racer_dir / "tracks.json"
             if manifest_path.is_file():
-                errors.extend(validate_manifest(manifest_path, strict=False))
+                errors.extend(validate_manifest(manifest_path, strict=False, gpx_cache=gpx_cache))
 
     if not strict:
         audit_issue_count = sum(len(report["errors"]) for report in audit_reports)

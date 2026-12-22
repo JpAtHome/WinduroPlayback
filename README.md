@@ -41,7 +41,7 @@ Use at most one finish field: `finishAtLastRecordedPoint`, `stopTime`, or `compl
 
 ## Event data and manifests
 
-Event data lives in `by-date/YYYY-MM-DD/` (`tracks.json` plus one GPX per racer). Generated playback artifacts live under the gitignored `generated/` directory: `catalog.json` and `by-racer/<racer_id>/` manifests that reference GPX files in `by-date/` (no duplicate GPX copies).
+Event data lives in `by-date/YYYY-MM-DD/` (`tracks.json` plus one GPX per racer). Generated playback artifacts live under the gitignored `generated/` directory: `catalog.json`, compact gzipped binary track bundles (`by-date/<date>/tracks.wtrb` and `by-racer/<racer_id>/tracks.wtrb`) used for fast loading with automatic GPX fallback, and `by-racer/<racer_id>/` manifests that reference GPX files in `by-date/` (no duplicate GPX copies).
 
 Use the **Event** dropdown to load one race day (`?date=YYYY-MM-DD` in the URL). Use **Racer** to compare the same person across events (`?racer=Racer_Id`). Only one of those parameters is used at a time; with no parameter, the most recent event loads. Run `python scripts/update_tracks.py` after checkout and after adding dated folders to generate `generated/catalog.json` and `generated/by-racer/` manifests. Generated racer manifests assign unique primary colors from `colors.js`.
 
@@ -58,11 +58,11 @@ Each manifest contains participant details, gear, timing estimates, track colors
   python scripts/validate_tracks.py
   ```
 
-Route validation is strict by default. Use `--non-strict` to inspect route findings without failing on them; manifest and GPX errors still fail validation. Pull requests regenerate artifacts and run strict validation. Deployment regenerates and validates artifacts before publishing.
+Route validation is strict by default. Use `--non-strict` to inspect route findings without failing on them; manifest and GPX errors still fail validation. Pull requests regenerate artifacts and run strict validation. Deployment runs `python scripts/build_site.py` to regenerate, validate, and stage `_site/` before publishing.
 
 ## Map and data
 
-The map uses [Leaflet 1.9.4](https://leafletjs.com/reference-1.9.4.html) and Esri World Imagery. Imagery attribution is shown on the map; review [Esri's World Imagery terms](https://goto.arcgisonline.com/maps/World_Imagery) and [data attribution guidance](https://www.esri.com/en-us/legal/terms/data-attributions).
+The map uses [Leaflet 1.9.4](https://leafletjs.com/reference-1.9.4.html) (vendored locally under `vendor/leaflet/` under the BSD 2-Clause License) and Esri World Imagery. Imagery attribution is shown on the map; review [Esri's World Imagery terms](https://goto.arcgisonline.com/maps/World_Imagery) and [data attribution guidance](https://www.esri.com/en-us/legal/terms/data-attributions).
 
 This public site includes participant GPX tracks and precise route locations. The participants have approved their publication.
 
