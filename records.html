@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <title>Winduro Historical Records</title>
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body class="records-page">
+    <main class="records-layout">
+      <header class="records-heading">
+        <div class="site-header">
+          <span class="site-brand">WINDURO</span>
+          <nav class="site-tabs" aria-label="Winduro pages">
+            <a class="site-tab" href="./index.html">Playback</a>
+            <a class="site-tab" href="./records.html" aria-current="page">Records</a>
+          </nav>
+        </div>
+        <h1>Historical records</h1>
+      </header>
+
+      <div class="records-content">
+        <nav class="records-view-tabs" aria-label="Records views">
+          <div class="records-history-row">
+            <div class="records-view-tab-row" role="tablist" aria-label="History">
+              <button id="records-tab-history" class="records-view-tab" type="button" role="tab" data-view="history" aria-selected="false" aria-controls="records-view-panel" tabindex="-1" disabled>Full History</button>
+            </div>
+            <label id="history-sort-controls" class="records-sort-control" hidden>
+              <span>Sort by</span>
+              <select id="history-sort" aria-label="Sort Full History" disabled>
+                <option value="duration">Completion time (fastest first)</option>
+                <option value="participant">Participant (A–Z)</option>
+                <option value="discipline">Discipline (A–Z)</option>
+                <option value="date">Race date (newest first)</option>
+              </select>
+            </label>
+          </div>
+          <p class="records-view-label">Leaderboards</p>
+          <div class="records-view-tab-row" role="tablist" aria-label="Leaderboards">
+            <button id="records-tab-overall" class="records-view-tab" type="button" role="tab" data-view="leaderboard" aria-selected="true" aria-controls="records-view-panel" tabindex="0" disabled>Overall</button>
+            <button id="records-tab-windsurf" class="records-view-tab" type="button" role="tab" data-view="leaderboard" data-discipline="Windsurf" aria-selected="false" aria-controls="records-view-panel" tabindex="-1" disabled>Windsurf</button>
+            <button id="records-tab-windfoil" class="records-view-tab" type="button" role="tab" data-view="leaderboard" data-discipline="Windfoil" aria-selected="false" aria-controls="records-view-panel" tabindex="-1" disabled>Windfoil</button>
+            <button id="records-tab-wingfoil" class="records-view-tab" type="button" role="tab" data-view="leaderboard" data-discipline="Wingfoil" aria-selected="false" aria-controls="records-view-panel" tabindex="-1" disabled>Wingfoil</button>
+            <button id="records-tab-parawing" class="records-view-tab" type="button" role="tab" data-view="leaderboard" data-discipline="Parawing" aria-selected="false" aria-controls="records-view-panel" tabindex="-1" disabled>Parawing</button>
+            <button id="records-tab-formula" class="records-view-tab" type="button" role="tab" data-view="leaderboard" data-discipline="Formula" aria-selected="false" aria-controls="records-view-panel" tabindex="-1" disabled>Formula</button>
+          </div>
+        </nav>
+
+        <section id="records-view-panel" class="records-panel" role="tabpanel" aria-labelledby="records-tab-overall" aria-label="Finished race records" tabindex="0">
+          <div id="records-filter-actions" class="records-filter-actions" hidden>
+            <button id="clear-filters" class="secondary" type="button">Clear filters</button>
+          </div>
+          <div class="records-table-wrap">
+            <table class="records-table">
+              <thead><tr id="record-headers"></tr></thead>
+              <tbody id="record-rows"></tbody>
+            </table>
+            <p id="records-empty" class="records-empty" role="status" aria-live="polite">Loading records…</p>
+          </div>
+        </section>
+      </div>
+
+      <div id="column-filter-menu" class="column-filter-menu" role="dialog" aria-modal="false" aria-labelledby="filter-menu-title" hidden>
+        <h2 id="filter-menu-title" class="filter-menu-title">Filter records</h2>
+        <label class="filter-search-label" for="filter-search">
+          <span>Find values</span>
+          <input id="filter-search" type="search" autocomplete="off">
+        </label>
+        <div class="filter-menu-actions">
+          <button id="select-visible-values" class="secondary" type="button">Select visible</button>
+          <button id="clear-visible-values" class="secondary" type="button">Clear visible</button>
+        </div>
+        <div id="filter-options" class="filter-options"></div>
+        <div class="filter-menu-footer">
+          <button id="cancel-filter" class="secondary" type="button">Cancel</button>
+          <button id="apply-filter" type="button">Apply</button>
+        </div>
+      </div>
+
+    </main>
+    <script src="./records.js"></script>
+  </body>
+</html>
